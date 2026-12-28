@@ -1,0 +1,16 @@
+node_modules
+.next
+.env
+.env.*
+*.log
+*.tok
+.tmptok
+data
+public/downloads
+desktop
+.tmp-test
+tsconfig.tsbuildinfo
+dash_resp.txt
+ocr-body.json
+build-deploy.log
+gh-login.log

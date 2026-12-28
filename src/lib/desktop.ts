@@ -1,0 +1,536 @@
+/**
+ * Bridge to the Nexus AI Desktop app (Electron preload exposes window.nexusDesktop).
+ * On the plain web app this module is inert — desktopReady is false and nothing runs.
+ */
+
+export type NexusToolName =
+  | "system_info"
+  | "list_dir"
+  | "read_file"
+  | "write_file"
+  | "make_dir"
+  | "trash_path"
+  | "search_files"
+  | "run_command"
+  | "screenshot"
+  | "clipboard_read"
+  | "clipboard_write"
+  | "open_path"
+  | "open_app"
+  | "open_external"
+  | "pick_directory"
+  | "pick_file"
+  | "processes"
+  // Built-in (server-side) tools — work in the web app and the desktop app.
+  | "web_search"
+  | "web_fetch"
+  | "write_project_file"
+  | "read_project_file"
+  | "list_project_files"
+  | "delete_project_file"
+  | "search_project_files"
+  | "run_project_command"
+  | "preview_project"
+  | "generate_image";
+
+export interface NexusToolCall {
+  tool: NexusToolName;
+  args: Record<string, unknown>;
+}
+
+export interface NexusDesktopBridge {
+  isDesktop: true;
+  platform: string;
+  versions: { electron: string; chrome: string; node: string };
+  invoke(tool: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  window(action: "minimize" | "maximize" | "close"): Promise<boolean>;
+  /** Opens the system browser at /login?desktop=1 so sign-in hands back via nexus:// */
+  openBrowserSignIn?(next?: string): Promise<{ ok: boolean; url?: string; error?: string }>;
+  /** Opens the in-app server setup window (change the Nexus server URL). */
+  openSetup?(): Promise<boolean>;
+  /** Opens a file or folder on this computer with the OS default app (Explorer/browser). */
+  openPath?(target: string): Promise<{ ok: boolean; path?: string; error?: string }>;
+  /** Shows/hides the taskbar "AI is working" progress state and title label. */
+  setActivity?(working: boolean, label?: string): Promise<boolean> | void;
+}
+
+declare global {
+  interface Window {
+    nexusDesktop?: NexusDesktopBridge;
+  }
+}
+
+const TOOL_LABELS: Record<NexusToolName, string> = {
+  system_info: "System information — OS, CPU, memory, screen",
+  list_dir: "List a folder on this computer",
+  read_file: "Read a file from this computer",
+  write_file: "Write a file on this computer",
+  make_dir: "Create a folder on this computer",
+  trash_path: "Move a file/folder to the recycle bin",
+  search_files: "Search for files by name",
+  run_command: "Run a shell command on this computer",
+  screenshot: "Capture the screen",
+  clipboard_read: "Read the clipboard",
+  clipboard_write: "Write to the clipboard",
+  open_path: "Open a file or folder",
+  open_app: "Launch an app on this computer",
+  open_external: "Open a URL in the browser",
+  pick_directory: "Open a folder picker",
+  pick_file: "Open a file picker",
+  processes: "List running processes",
+  web_search: "Search the web",
+  web_fetch: "Read a web page",
+  write_project_file: "Save a file into the attached project",
+  read_project_file: "Read a file from the attached project",
+  list_project_files: "List files in the attached project",
+  delete_project_file: "Delete a file from the attached project",
+  search_project_files: "Search the attached project's files",
+  run_project_command: "Run a shell command in the attached project folder",
+  preview_project: "Render the project in a browser and screenshot the preview",
+  generate_image: "Generate an image and attach it to the chat"
+};
+
+const TOOL_NAMES = Object.keys(TOOL_LABELS) as NexusToolName[];
+
+/** Tools executed by the Nexus server (work in the website and the desktop app). */
+export const BUILTIN_TOOLS: NexusToolName[] = [
+  "web_search",
+  "web_fetch",
+  "write_project_file",
+  "read_project_file",
+  "list_project_files",
+  "delete_project_file",
+  "search_project_files",
+  "run_project_command",
+  "preview_project",
+  "generate_image"
+];
+
+export function isBuiltinTool(tool: NexusToolName | string): boolean {
+  return (BUILTIN_TOOLS as string[]).includes(tool);
+}
+
+function isToolName(v: unknown): v is NexusToolName {
+  return typeof v === "string" && (TOOL_NAMES as string[]).includes(v);
+}
+
+/**
+ * Pull the first JSON object out of a tool block, tolerating trailing model
+ * noise (e.g. a leaked "</rfl:parameter>" tag or missing closing fence).
+ */
+function extractToolJson(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  try {
+    const whole = JSON.parse(trimmed);
+    if (whole && typeof whole === "object" && !Array.isArray(whole)) return whole as Record<string, unknown>;
+  } catch {
+    // fall through to balanced-brace scan
+  }
+  const start = trimmed.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = start; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(trimmed.slice(start, i + 1));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/** Pull the last valid ```nexus-tool JSON block out of an assistant reply. */
+export function parseNexusToolCall(text: string): NexusToolCall | null {
+  if (!text) return null;
+  let found: NexusToolCall | null = null;
+  const accept = (raw: string) => {
+    const parsed = extractToolJson(raw);
+    if (!parsed) return;
+    const tool = parsed.tool ?? parsed.name;
+    if (!isToolName(tool)) return;
+    const rawArgs = parsed.args ?? parsed.arguments ?? {};
+    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
+    found = { tool, args };
+  };
+  // Closing fence is optional — some models stop after the JSON payload.
+  const re = /```nexus-tool[^\n]*\r?\n([\s\S]*?)(?:```|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) accept(match[1]);
+  // Nemotron / native tool-call format leaked as plain text: <|tool_call:start|>{...}<|tool_call:end|>
+  const nativeRe = /<\|tool_call:start\|>([\s\S]*?)(?:<\|tool_call:end\|>|$)/g;
+  while ((match = nativeRe.exec(text)) !== null) accept(match[1]);
+  // Bare trailing JSON tool object (e.g. {"tool":"run_command","args":{...}})
+  if (!found) {
+    const bare = text.match(/\{\s*"(?:tool|name)"\s*:\s*"(?:[a-z_]+)"[\s\S]*\}/i);
+    if (bare) accept(bare[0]);
+  }
+  return found;
+}
+
+/**
+ * Remove ```nexus-tool JSON blocks from a reply so the raw tool payload never
+ * shows in the chat bubble (the tool activity card already shows the action).
+ * Also hides an unterminated block while it is still streaming in.
+ */
+export function stripToolBlocks(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/```nexus-tool[^\n]*\r?\n[\s\S]*?```\r?\n?/g, "")
+    .replace(/```nexus-tool[^\n]*\r?\n[\s\S]*$/, "")
+    .replace(/<\|tool_call:start\|>[\s\S]*?(?:<\|tool_call:end\|>|$)/g, "")
+    .replace(/<\|[a-z_]+:\w+\|>/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimEnd();
+}
+
+export function describeToolCall(call: NexusToolCall): string {
+  return TOOL_LABELS[call.tool] ?? call.tool;
+}
+
+/** Common friendly site names → real URLs. */
+const SITE_URLS: Record<string, string> = {
+  google: "https://www.google.com",
+  youtube: "https://www.youtube.com",
+  github: "https://github.com",
+  gmail: "https://mail.google.com",
+  drive: "https://drive.google.com",
+  maps: "https://maps.google.com",
+  calendar: "https://calendar.google.com",
+  chatgpt: "https://chatgpt.com",
+  twitter: "https://x.com",
+  x: "https://x.com",
+  reddit: "https://www.reddit.com",
+  wikipedia: "https://www.wikipedia.org",
+  amazon: "https://www.amazon.com",
+  netflix: "https://www.netflix.com",
+  spotify: "https://open.spotify.com",
+  facebook: "https://www.facebook.com",
+  instagram: "https://www.instagram.com",
+  discord: "https://discord.com/app",
+  twitch: "https://www.twitch.tv",
+  linkedin: "https://www.linkedin.com",
+  stackoverflow: "https://stackoverflow.com",
+  roblox: "https://www.roblox.com",
+  tiktok: "https://www.tiktok.com",
+  whatsapp: "https://web.whatsapp.com"
+};
+
+/** Friendly app names for the open_app tool. */
+const APP_ALIASES: Record<string, string> = {
+  notepad: "notepad",
+  "note pad": "notepad",
+  calculator: "calc",
+  calc: "calc",
+  paint: "mspaint",
+  "ms paint": "mspaint",
+  cmd: "cmd",
+  "command prompt": "cmd",
+  powershell: "powershell",
+  terminal: "wt",
+  "windows terminal": "wt",
+  explorer: "explorer",
+  "file explorer": "explorer",
+  "task manager": "taskmgr",
+  settings: "ms-settings:",
+  "windows settings": "ms-settings:",
+  chrome: "chrome",
+  "google chrome": "chrome",
+  edge: "msedge",
+  "microsoft edge": "msedge",
+  firefox: "firefox",
+  brave: "brave",
+  spotify: "spotify",
+  discord: "discord",
+  vscode: "code",
+  "vs code": "code",
+  "visual studio code": "code",
+  steam: "steam",
+  fortnite: "fortnite",
+  "epic games": "epic games launcher",
+  "epic games launcher": "epic games launcher",
+  epic: "epic games launcher",
+  roblox: "roblox",
+  minecraft: "minecraft",
+  obs: "obs",
+  "obs studio": "obs",
+  valorant: "valorant"
+};
+
+/** Context for the attached project file — lets direct commands open its files/folder. */
+export interface ProjectContext {
+  id: string;
+  name: string;
+  /** Absolute folder path on the local machine (from /api/projects/[id]). */
+  dir?: string | null;
+  /** Relative file paths saved in the project. */
+  files: string[];
+}
+
+function joinProjectPath(dir: string, rel: string): string {
+  const cleanDir = dir.replace(/[\\/]+$/, "");
+  if (!rel) return cleanDir;
+  const sep = cleanDir.includes("\\") && !cleanDir.includes("/") ? "\\" : "/";
+  return `${cleanDir}${sep}${rel.split("/").join(sep)}`;
+}
+
+function pickHtmlEntry(files: string[]): string | null {
+  const htmls = files.filter((f) => /\.html?$/i.test(f));
+  if (htmls.length === 0) return null;
+  const rootIndex = htmls.find((f) => f.toLowerCase() === "index.html" || f.toLowerCase() === "index.htm");
+  if (rootIndex) return rootIndex;
+  return [...htmls].sort((a, b) => {
+    const da = a.split("/").length;
+    const db = b.split("/").length;
+    return da !== db ? da - db : a.localeCompare(b);
+  })[0];
+}
+
+/**
+ * Deterministic parser for simple "do it on my computer" commands.
+ * Models on the free relay sometimes refuse computer control, so basic actions
+ * like "open google" or "take a screenshot" are executed directly by the app.
+ * When a project is attached, "open the file" / "open the folder" / "open index.html"
+ * resolve to the real project files.
+ */
+export function parseDirectDesktopCommand(raw: string, project?: ProjectContext | null): NexusToolCall | null {
+  const text = raw.trim().replace(/[.!?]+$/, "");
+  if (!text) return null;
+  const lower = text.toLowerCase().replace(/\s+/g, " ");
+
+  if (project && project.dir) {
+    const dir = project.dir;
+    const files = project.files ?? [];
+    const openFile = (rel: string | null): NexusToolCall =>
+      rel
+        ? { tool: "open_path", args: { path: joinProjectPath(dir, rel), rel } }
+        : { tool: "open_path", args: { path: dir, rel: "" } };
+    const entry = pickHtmlEntry(files);
+    const t = lower.replace(/^please\s+/, "").replace(/\s+/g, " ").trim();
+
+    // Asking for a picture / preview / screenshot of the project → render it and show it.
+    const shotAsk =
+      /^(?:(?:can you|could you|can u|could u|give|send|show|make|take|get)(?: me)? (?:a |an )?)?(?:pic|pics|picture|photo|screenshot|screen ?shot|preview|snapshot)(?: of (?:it|this|that|the (?:project|site|website|web ?page|page|app|application|file|preview|design)))?[\\/!.?]*$/;
+    const previewVerb =
+      /^(?:(?:show|send|give|make)(?: me)?(?: a)? (?:preview|screenshot|picture|pic)(?: of)? )?(?:preview|render|screenshot)(?: it| this| that| the (?:project|site|website|page|app|file))?(?: for me)?$/;
+    if (shotAsk.test(t) || previewVerb.test(t)) {
+      return { tool: "preview_project", args: entry ? { path: entry } : {} };
+    }
+
+    // Open the project folder in Explorer / Finder
+    const folderRe1 =
+      /^(open|show|reveal|view)( me)?( the| my)?( project| source)?( folder| directory| dir| files| explorer| file explorer)( again)?$/;
+    const folderRe2 = /^(show|reveal|open)( it| this| that| the project| the folder| the project folder)? in (file )?explorer$/;
+    if (folderRe1.test(t) || folderRe2.test(t)) {
+      return openFile(null);
+    }
+
+    // A specific file in the project mentioned by full path or basename
+    const verbMatch = t.match(/^(open|show|view|preview|run|launch|start|display)\b(.*)$/);
+    if (verbMatch) {
+      const rest = verbMatch[2].trim();
+      const wanted = rest
+        .replace(/^(me|up)\s+/, "")
+        .replace(/^(the|my|a)\s+/, "")
+        .replace(/\b(file|project file)\b/g, "")
+        .replace(/\b(in|with)\b.*$/, "")
+        .replace(/[\s"'`]+/g, "")
+        .toLowerCase();
+      if (wanted) {
+        const hit =
+          files.find((f) => f.toLowerCase() === wanted) ??
+          files.find((f) => f.toLowerCase().endsWith("/" + wanted)) ??
+          files.find((f) => (f.toLowerCase().split("/").pop() ?? "") === wanted);
+        if (hit) return openFile(hit);
+      }
+    }
+
+    // Generic "open the file" / "open it" / "preview the site" / "run the app" / "open in browser"
+    const entryRe1 =
+      /^(open|view|show|preview|launch|run|start|display)( me)?( the| my)?( project)?( file| files| site| website| web ?page| page| app| application| project| preview| landing page| index(\\.html)?| html| html file| it)( in( the)? (browser|chrome|edge|firefox))?$/;
+    const entryRe2 = /^(open|run|launch|preview)( it| the file| the project| the site| the app| the page| the website| this| that)( in( the)? (browser|chrome|edge|firefox))?$/;
+    const entryRe3 = /^(preview( it)?|open in( the)? (browser|chrome|edge|firefox))$/;
+    if (entryRe1.test(t) || entryRe2.test(t) || entryRe3.test(t)) {
+      return openFile(entry ?? null);
+    }
+  }
+
+  // Screenshot
+  if (/^(take )?(a )?screenshot$/.test(lower) || /^capture (the )?screen(shot)?$/.test(lower)) {
+    return { tool: "screenshot", args: {} };
+  }
+
+  // Web search: "search the web for X", "google X", "look up X online"
+  const searchMatch = text.match(
+    /^(?:search|look ?up|find|google)(?: the)?(?: web| internet| online)?(?: for)?\s+(.+)$/i
+  );
+  if (searchMatch) {
+    const query = searchMatch[1].trim().replace(/^["']|["']$/g, "");
+    if (query.length >= 2 && !/^https?:\/\//i.test(query)) {
+      return { tool: "web_search", args: { query } };
+    }
+  }
+
+  // List folders
+  if (/^(list|show)( me)? (my )?(home )?(folder|files|directory|dir)$/.test(lower)) {
+    return { tool: "list_dir", args: { path: "~" } };
+  }
+  if (/^(list|show)( me)? (the )?(desktop|documents|downloads)( folder| files)?$/.test(lower)) {
+    const map: Record<string, string> = { desktop: "Desktop", documents: "Documents", downloads: "Downloads" };
+    const which = lower.match(/(desktop|documents|downloads)/)?.[1] ?? "desktop";
+    return { tool: "list_dir", args: { path: `~/${map[which]}` } };
+  }
+
+  // Run a shell command: "run <command>"
+  const runMatch = text.match(/^(?:run|execute)(?: command| this)?\s*:?\s+(.+)$/i);
+  if (runMatch) {
+    return { tool: "run_command", args: { command: runMatch[1] } };
+  }
+
+  // Open a URL / site
+  const openMatch = lower.match(/^(?:open|launch|visit|go to|start)\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+(?:app|application|website|site|page))?$/);
+  if (openMatch) {
+    let target = openMatch[1].trim();
+    target = target.replace(/^(my|the)\s+/, "");
+
+    const mapped = SITE_URLS[target];
+    if (mapped) return { tool: "open_external", args: { url: mapped } };
+
+    // Looks like a URL or domain → open in browser.
+    if (/^https?:\/\//i.test(target)) return { tool: "open_external", args: { url: target } };
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(target)) {
+      return { tool: "open_external", args: { url: `https://${target}` } };
+    }
+
+    const app = APP_ALIASES[target];
+    if (app) return { tool: "open_app", args: { name: app } };
+
+    // Anything else with a plain app/game name ("fortnite", "epic games launcher",
+    // "counter strike 2") → let the desktop launcher resolve it against Start Menu,
+    // registry, PATH and installed programs.
+    if (/^[a-z0-9 ._+&:-]+$/i.test(target) && target.length <= 60) {
+      return { tool: "open_app", args: { name: target } };
+    }
+  }
+
+  return null;
+}
+
+/** Turn a direct desktop tool result into readable assistant text. */
+export function summarizeDesktopResult(call: NexusToolCall, res: Record<string, unknown>): string {
+  if (!res || res.ok !== true) {
+    return `That didn't work: ${String(res?.error ?? "unknown error")}`;
+  }
+  switch (call.tool) {
+    case "open_external":
+      return `Opened ${String(res.url)} in your browser.`;
+    case "open_path": {
+      const target = String(res.opened ?? res.path ?? call.args.path ?? "");
+      if (res.kind === "folder" || String(call.args.rel ?? "x") === "") {
+        return `Opened the project folder in Explorer: ${target}`;
+      }
+      return `Opened ${target} on your computer.`;
+    }
+    case "open_app": {
+      const label = String(res.name ?? call.args.name ?? "app");
+      if (res.verified === false) {
+        return `I asked Windows to open ${label}, but couldn't confirm it actually started${
+          typeof res.note === "string" && res.note ? ` — ${res.note}` : "."
+        }`;
+      }
+      return `Launched ${label}${res.process ? ` (${String(res.process)})` : ""}.`;
+    }
+    case "screenshot":
+      return "Captured your screen.";
+    case "preview_project":
+      return "Rendered a preview screenshot of the project.";
+    case "list_dir": {
+      const entries = Array.isArray(res.entries) ? (res.entries as { name: string; type: string }[]) : [];
+      const lines = entries.slice(0, 200).map((e) => `${e.type === "dir" ? "[dir]" : "[file]"} ${e.name}`);
+      return `Contents of ${String(res.path)}:\n\n${lines.join("\n") || "(empty)"}`;
+    }
+    case "run_command": {
+      const out = String(res.stdout ?? "").trim();
+      const err = String(res.stderr ?? "").trim();
+      const code = res.exitCode ?? 0;
+      return `Command finished (exit ${String(code)}).${out ? `\n\n${out}` : ""}${err ? `\n\nstderr:\n${err}` : ""}`;
+    }
+    case "web_search": {
+      const results = Array.isArray(res.results)
+        ? (res.results as { title?: string; url?: string; snippet?: string }[])
+        : [];
+      if (results.length === 0) return `No web results found for "${String(call.args.query ?? "")}".`;
+      const lines = results.slice(0, 8).map(
+        (r, i) => `${i + 1}. ${r.title ?? "Untitled"}\n   ${r.url ?? ""}${r.snippet ? `\n   ${r.snippet}` : ""}`
+      );
+      return `Web results for "${String(res.query ?? call.args.query ?? "")}":\n\n${lines.join("\n\n")}`;
+    }
+    case "web_fetch": {
+      const title = typeof res.title === "string" && res.title ? `${res.title}\n` : "";
+      const text = String(res.text ?? "").trim();
+      return `Fetched ${String(res.url ?? call.args.url ?? "")}:\n${title}${text || "(no readable text)"}`;
+    }
+    case "write_project_file":
+      return `Saved ${String(res.path ?? call.args.path ?? "file")} (${String(res.size ?? 0)} bytes) to the project folder.`;
+    case "read_project_file":
+      return `Contents of ${String(res.path ?? call.args.path ?? "file")}:\n\n${String(res.text ?? "")}`;
+    case "list_project_files": {
+      const files = Array.isArray(res.files) ? (res.files as string[]) : [];
+      return files.length ? `Project files:\n${files.map((f) => `- ${f}`).join("\n")}` : "The project folder has no files yet.";
+    }
+    case "delete_project_file":
+      return `Deleted ${String(res.path ?? call.args.path ?? "file")} from the project folder.`;
+    case "search_project_files": {
+      const matches = Array.isArray(res.matches)
+        ? (res.matches as { path: string; line?: number; text: string }[])
+        : [];
+      if (matches.length === 0) return `No matches for "${String(res.query ?? call.args.query ?? "")}".`;
+      const lines = matches
+        .slice(0, 40)
+        .map((m) => `${m.path}${m.line ? `:${m.line}` : ""} — ${m.text}`);
+      return `Matches for "${String(res.query ?? call.args.query ?? "")}":\n${lines.join("\n")}`;
+    }
+    case "run_project_command": {
+      const out = String(res.stdout ?? "").trim();
+      const err = String(res.stderr ?? "").trim();
+      const code = res.exitCode ?? 0;
+      return `Command finished (exit ${String(code)}).${out ? `\n\n${out}` : ""}${err ? `\n\nstderr:\n${err}` : ""}`;
+    }
+    case "generate_image": {
+      const count = Array.isArray(res.images) ? (res.images as string[]).length : 0;
+      return `Generated ${count || 1} image${count === 1 ? "" : "s"} for: ${String(res.prompt ?? call.args.prompt ?? "")}`;
+    }
+    default:
+      return `Done: ${JSON.stringify(res).slice(0, 800)}`;
+  }
+}
+
+/** Execute a tool through the desktop bridge. Always returns a string for the model. */
+export async function executeDesktopTool(call: NexusToolCall): Promise<string> {
+  const bridge = typeof window !== "undefined" ? window.nexusDesktop : undefined;
+  if (!bridge?.isDesktop) return "Desktop bridge is not available. Ask the user to open the desktop app.";
+  try {
+    const res = await bridge.invoke(call.tool, call.args);
+    const json = JSON.stringify(res, null, 2);
+    return json.length > 16000 ? json.slice(0, 16000) + "\n…[truncated]" : json;
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+}

@@ -1,0 +1,89 @@
+import { NextRequest, NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+import { getModel, isValidModel } from "@/lib/validation";
+
+export const dynamic = "force-dynamic";
+
+const THEMES = ["dark", "light", "system"];
+
+export async function GET() {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  let { data: prefs } = await supabase
+    .from("user_preferences")
+    .select("*")
+    .eq("user_id", user.id)
+    .maybeSingle();
+
+  if (!prefs) {
+    const { data: created } = await supabase
+      .from("user_preferences")
+      .insert({ user_id: user.id })
+      .select("*")
+      .single();
+    prefs = created;
+  }
+
+  return NextResponse.json({ preferences: prefs });
+}
+
+export async function PATCH(request: NextRequest) {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  let body: Record<string, unknown>;
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  const updates: Record<string, unknown> = {};
+
+  if (body.default_model_id !== undefined) {
+    if (body.default_model_id === null || body.default_model_id === "") {
+      updates.default_model_id = null;
+      updates.default_provider = null;
+    } else if (isValidModel(body.default_model_id)) {
+      const def = getModel(body.default_model_id)!;
+      updates.default_model_id = def.id;
+      updates.default_provider = def.provider;
+    } else {
+      return NextResponse.json({ error: "Unknown model" }, { status: 400 });
+    }
+  }
+
+  if (typeof body.theme === "string") {
+    if (!THEMES.includes(body.theme)) {
+      return NextResponse.json({ error: "Invalid theme" }, { status: 400 });
+    }
+    updates.theme = body.theme;
+  }
+
+  if (typeof body.email_notifications === "boolean") {
+    updates.email_notifications = body.email_notifications;
+  }
+  if (typeof body.product_updates === "boolean") {
+    updates.product_updates = body.product_updates;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return NextResponse.json({ error: "Nothing to update" }, { status: 400 });
+  }
+
+  // Upsert so a missing row never blocks a save.
+  const { data, error } = await supabase
+    .from("user_preferences")
+    .upsert({ user_id: user.id, ...updates }, { onConflict: "user_id" })
+    .select("*")
+    .single();
+
+  if (error || !data) {
+    return NextResponse.json({ error: "Failed to update preferences" }, { status: 500 });
+  }
+
+  return NextResponse.json({ preferences: data });
+}
