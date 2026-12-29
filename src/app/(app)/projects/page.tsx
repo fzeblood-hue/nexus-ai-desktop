@@ -118,6 +118,14 @@ export default function ProjectsPage() {
       setFiles([]);
       setActivePath(null);
       setNewName("");
+      // Desktop app: create the project's named folder on this PC right away
+      // (Documents\\Nexus Projects\\<project name>) so it matches the project.
+      if (window.nexusDesktop) {
+        const synced = await syncProjectToDesktop(res.project.id, res.project.name, null, false);
+        if (synced && synced.ok === false) {
+          setError(synced.error || "Project created, but its folder could not be created on this PC.");
+        }
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to create project");
     } finally {

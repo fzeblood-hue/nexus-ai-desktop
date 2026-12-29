@@ -594,6 +594,10 @@ export const ChatView = memo(function ChatView() {
       setProjects((prev) => [{ id: res.project.id, name: res.project.name }, ...prev]);
       selectProject(res.project.id, res.project.name);
       setNewProjectName("");
+      // Desktop app: create the named project folder on this PC immediately.
+      if (window.nexusDesktop) {
+        void syncProjectToDesktop(res.project.id, res.project.name, null, false).catch(() => {});
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to create project");
     } finally {

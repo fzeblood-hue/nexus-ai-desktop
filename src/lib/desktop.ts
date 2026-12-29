@@ -56,6 +56,7 @@ export interface NexusDesktopBridge {
     name: string;
     files: { path: string; content: string }[];
     openRel?: string | null;
+    open?: boolean;
   }): Promise<{ ok: boolean; path?: string; dir?: string; error?: string }>;
   /** Shows/hides the taskbar "AI is working" progress state and title label. */
   setActivity?(working: boolean, label?: string): Promise<boolean> | void;
@@ -125,7 +126,8 @@ export function isBuiltinTool(tool: NexusToolName | string): boolean {
 export async function syncProjectToDesktop(
   projectId: string,
   fallbackName: string,
-  openRel: string | null
+  openRel: string | null,
+  open = true
 ): Promise<{ ok: boolean; path?: string; dir?: string; error?: string }> {
   const bridge = typeof window !== "undefined" ? window.nexusDesktop : undefined;
   if (!bridge) return { ok: false, error: "Desktop app required to open files on this PC" };
@@ -140,7 +142,7 @@ export async function syncProjectToDesktop(
     .map((f) => ({ path: f.path as string, content: f.content as string }));
   const name = data.project?.name || fallbackName || "project";
   if (bridge.saveProject) {
-    return await bridge.saveProject({ name, files, openRel });
+    return await bridge.saveProject({ name, files, openRel, open });
   }
   // Older desktop builds don't expose nexus:save-project — fall back to the
   // generic tool bridge (write_file / open_path) that every build has.
@@ -177,6 +179,9 @@ export async function syncProjectToDesktop(
         const exists = await bridge.invoke("read_file", { path: cand });
         if (exists && exists.ok !== false) targetPath = cand;
       }
+    }
+    if (!open) {
+      return { ok: true, path: dirFull, dir: dirFull };
     }
     const opened = await bridge.invoke("open_path", { path: targetPath });
     const openedPath = opened && typeof opened.path === "string" ? opened.path : targetPath;
