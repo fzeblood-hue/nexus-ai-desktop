@@ -215,6 +215,37 @@ function writeBool(key: string, value: boolean) {
 }
 
 /** Recognize tool-result rows stored as user messages and pull out name/status/body. */
+// Replies that announce more work ("Writing those now", "Stylesheet next,
+// then launch.") instead of actually calling the next tool. The agent loop
+// uses these to keep going instead of ending the turn mid-task.
+const UNFINISHED_PATTERNS: RegExp[] = [
+  /\bwriting\s+(?:those|these|it|them|the\s+[a-z][a-z0-9 ]{0,30})\s+now\b/i,
+  /\bnow\s+(?:writing|building|creating|adding|wiring|implementing)\b/i,
+  /\bstill\s+(?:writing|building|working|creating|going|need(?:s)?)\b/i,
+  /\b(?:stylesheet|renderer|preload|main\s+process|logic|files?|ui|shell)\s+next\b/i,
+  /\bthen\s+(?:the\s+)?(?:launch|renderer|stylesheet|ui|logic|build|run|open)\b/i,
+  /\blet me\s+(?:now\s+)?(?:write|build|create|add|finish|make|wire|implement)\b/i,
+  /\bi'?ll\s+(?:now\s+|start\s+|go ahead and\s+)?(?:write|build|create|add|wire|finish|make|implement)\b/i,
+  /\bneed\s+(?:to\s+)?(?:write|build|create|add|finish|wire|implement|install)\s+(?:the|a|an|those|these|it|them)\b/i,
+  /\b(?:coming\s+up|one\s+moment|hold\s+on|almost\s+done|almost\s+there|there'?s\s+(?:more|still)|more\s+to\s+(?:do|come|write)|remain(?:s|ing)\s+to)\b/i,
+  /\bnext(?:\s+(?:up|step))?\s*[:,-]/i
+];
+
+function looksUnfinished(raw: string): boolean {
+  const t = (raw ?? "").trim();
+  if (!t) return false;
+  if (/[:,\u2014-]$/.test(t)) return true;
+  if (/\.\.\.$/.test(t)) return true;
+  return UNFINISHED_PATTERNS.some((re) => re.test(t));
+}
+
+const COMPLETION_CLAIM_PATTERN =
+  /\b(?:all done|done|finished|completed?|built|created|installed|launched|opened|ready|all set|it'?s (?:running|open|live)|works now|working now|up and running)\b/i;
+
+function looksLikeCompletionClaim(raw: string): boolean {
+  return COMPLETION_CLAIM_PATTERN.test(raw ?? "");
+}
+
 function parseToolResult(content: string): { name: string; status: "done" | "error" | "denied"; body: string } | null {
   let name = "";
   let denied = false;
@@ -1563,16 +1594,57 @@ export const ChatView = memo(function ChatView() {
         }
       }
 
-      const MAX_STEPS = 12;
+      const MAX_STEPS = 30;
+      const MAX_CONTINUATIONS = 8;
       let convo = [...history];
       let currentAssistantId = assistantId;
       // Only show the live project preview card when this turn actually wrote,
       // deleted or built something in the attached project — plain replies and
       // image generations must not re-pin an old preview from another chat.
       let projectTouched = false;
-      for (let step = 0; step < MAX_STEPS; step++) {
+      let toolSteps = 0;
+      let continuations = 0;
+      for (;;) {
         const call = parseNexusToolCall(full);
-        if (!call) break;
+        if (!call) {
+          // The model stopped talking without calling a tool. If it announced
+          // more work ("Writing those now", "Stylesheet next") or claimed the
+          // job is done without running a single tool this turn, keep the
+          // agent loop going instead of ending mid-task.
+          const taskScope = Boolean(projectIdRef.current) || (desktopReady && controlMode);
+          if (taskScope && continuations < MAX_CONTINUATIONS) {
+            const cleanText = stripToolBlocks(full ?? "");
+            const unfinished = looksUnfinished(cleanText);
+            const unverifiedDone = toolSteps === 0 && looksLikeCompletionClaim(cleanText);
+            if (unfinished || unverifiedDone) {
+              continuations++;
+              const nudge = unverifiedDone
+                ? "You reported this as done without calling any tool. Verify it for real right now: run a check that proves it works (run_project_command build/test, or open_path/open_app to confirm it launches), fix anything that fails, and only then report the final result. If something is still missing, keep calling tools until the whole task is finished."
+                : "You stopped in the middle of the task without calling a tool. Do not just describe what comes next — do it now: call the next tool in this message. Continue until every part is built, checked, and actually working; then give the final answer.";
+              const contId = crypto.randomUUID();
+              const contAssistant: ChatMessage = {
+                id: contId,
+                role: "assistant",
+                content: "",
+                model_id: modelId,
+                provider: currentModel?.provider,
+                turnStartedAt: Date.now()
+              };
+              setMessages((prev) => [...prev, contAssistant]);
+              convo = [
+                ...convo,
+                { role: "assistant", content: full },
+                { role: "user", content: nudge }
+              ];
+              full = await runCompletion(convo, contId, false);
+              currentAssistantId = contId;
+              continue;
+            }
+          }
+          break;
+        }
+        if (toolSteps >= MAX_STEPS) break;
+        toolSteps++;
         const builtinCall = isBuiltinTool(call.tool);
         // Opening the attached project's folder/files works on the web too — it
         // goes through the local server, not the desktop bridge.

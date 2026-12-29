@@ -202,7 +202,7 @@ export function ToolRun({
   const ActiveIcon = active.icon;
   const hasError = steps.some((s) => s.tool.status === "error" || s.tool.status === "denied");
   const count = steps.length;
-  const statusWord = running ? "Thinking" : live ? "Working" : hasError ? "Finished with errors" : "Done";
+  const statusWord = running ? "Thinking" : live ? "Working" : hasError ? "Finished with errors" : "Step done";
 
   return (
     <div className="w-full max-w-[85%] animate-fade-up">
