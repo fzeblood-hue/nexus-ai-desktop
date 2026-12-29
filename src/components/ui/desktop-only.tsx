@@ -5,11 +5,20 @@ import Link from "next/link";
 import { Download, MonitorDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-/** True only inside the Nexus AI Desktop shell (Electron bridge present). */
-export function useIsDesktop(): boolean {
-  const [desktop, setDesktop] = useState(false);
+/**
+ * True only inside the Nexus AI Desktop shell (Electron bridge present).
+ * Returns null until the client has checked, so pages render neither the
+ * desktop controls nor the "needs the desktop app" notice on the server-rendered
+ * HTML (which used to flash inside the actual desktop app before hydration).
+ */
+export function useIsDesktop(): boolean | null {
+  const [desktop, setDesktop] = useState<boolean | null>(null);
   useEffect(() => {
-    setDesktop(Boolean(window.nexusDesktop?.isDesktop));
+    const bridge = Boolean(window.nexusDesktop?.isDesktop);
+    const marked =
+      document.documentElement.classList.contains("nexus-desktop") ||
+      document.documentElement.dataset.desktop === "true";
+    setDesktop(bridge || marked);
   }, []);
   return desktop;
 }

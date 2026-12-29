@@ -202,7 +202,7 @@ export default function ProjectsPage() {
   };
 
   const openOnComputer = async (project: ProjectSummary, rel: string | null) => {
-    if (!isDesktop) {
+    if (isDesktop === false) {
       // Website users can't open files on their own PC — send them to the app download.
       router.push("/download");
       return;
@@ -260,7 +260,7 @@ export default function ProjectsPage() {
         </p>
       </div>
 
-      {!isDesktop && (
+      {isDesktop === false && (
         <DesktopFeatureNotice
           className="mt-4 animate-fade-up"
           title="Opening folders and files on your computer needs the desktop app"
@@ -426,7 +426,7 @@ export default function ProjectsPage() {
                     }
                   >
                     <FolderOpen className="h-3.5 w-3.5" /> Open folder
-                    {!isDesktop && (
+                    {isDesktop === false && (
                       <span className="ml-0.5 inline-flex items-center gap-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
                         <MonitorDown className="h-3 w-3" /> App only
                       </span>
@@ -520,7 +520,7 @@ export default function ProjectsPage() {
                               }
                             >
                               <FolderOpen className="h-3 w-3" /> Open
-                              {!isDesktop && (
+                              {isDesktop === false && (
                                 <span className="ml-0.5 inline-flex items-center gap-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-1 py-0.5 text-[9px] font-semibold text-amber-200">
                                   <MonitorDown className="h-2.5 w-2.5" /> App
                                 </span>

@@ -370,6 +370,7 @@ export const ChatView = memo(function ChatView() {
 
   // Desktop app bridge (computer control — desktop only)
   const [desktopReady, setDesktopReady] = useState(false);
+  const [desktopChecked, setDesktopChecked] = useState(false);
   const [controlMode, setControlMode] = useState(false);
   const [pendingTool, setPendingTool] = useState<NexusToolCall | null>(null);
   const toolApprovalRef = useRef<{ resolve: (v: boolean) => void } | null>(null);
@@ -485,6 +486,7 @@ export const ChatView = memo(function ChatView() {
     }
     const ready = Boolean(window.nexusDesktop?.isDesktop);
     setDesktopReady(ready);
+    setDesktopChecked(true);
     // Computer control is ON by default in the desktop app; the toggle lives in
     // Settings → Computer and stays in sync through a window event.
     const sync = () => {
@@ -2900,7 +2902,7 @@ export const ChatView = memo(function ChatView() {
 
                   {projectId && (
                     <div className="mt-2 border-t border-ink-700/70 pt-2">
-                      {!desktopReady && (
+                      {desktopChecked && !desktopReady && (
                         <div className="mx-2 mb-2 flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-2 py-1.5 text-[10px] text-amber-100/80">
                           <span className="flex items-center gap-1.5">
                             <MonitorDown className="h-3 w-3 shrink-0 text-amber-200" />
@@ -2931,7 +2933,7 @@ export const ChatView = memo(function ChatView() {
                           }
                         >
                           Open folder
-                          {!desktopReady && (
+                          {desktopChecked && !desktopReady && (
                             <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0.5 text-[9px] font-semibold text-amber-200">
                               <MonitorDown className="h-2.5 w-2.5" /> App
                             </span>
@@ -2961,7 +2963,7 @@ export const ChatView = memo(function ChatView() {
                                   {dir && <span className="text-muted/50">{dir}/</span>}
                                   {name}
                                 </span>
-                                {!desktopReady && <MonitorDown className="h-2.5 w-2.5 shrink-0 text-amber-300" />}
+                                {desktopChecked && !desktopReady && <MonitorDown className="h-2.5 w-2.5 shrink-0 text-amber-300" />}
                               </button>
                             );
                           })}

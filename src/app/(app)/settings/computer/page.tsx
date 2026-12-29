@@ -25,7 +25,7 @@ const CAPABILITIES = [
 ];
 
 export default function ComputerSettingsPage() {
-  const [desktop, setDesktop] = useState(false);
+  const [desktop, setDesktop] = useState<boolean | null>(null);
   const [control, setControl] = useState(true);
   const [autoApprove, setAutoApprove] = useState(false);
 
@@ -64,7 +64,7 @@ export default function ComputerSettingsPage() {
 
   return (
     <div className="space-y-4">
-      {!desktop && (
+      {desktop === false && (
         <DesktopFeatureNotice
           title="Computer control is desktop-app only"
           text="The website can't open apps, touch files, run commands or take screenshots on your computer. Download the Nexus AI Desktop app — this setting turns on automatically there."
@@ -118,7 +118,7 @@ export default function ComputerSettingsPage() {
             : "Computer control is OFF. The AI can still chat, search the web and build project files."}
         </div>
 
-        {!desktop && (
+        {desktop === false && (
           <p className="mt-3 text-xs text-muted">
             Local computer actions (apps, files, shell, screenshots) run only inside the{" "}
             <Link href="/download" className="text-violet-300 hover:underline">
