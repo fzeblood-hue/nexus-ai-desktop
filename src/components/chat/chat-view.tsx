@@ -53,6 +53,7 @@ import {
   parseNexusToolCall,
   stripToolBlocks,
   summarizeDesktopResult,
+  syncProjectToDesktop,
   type NexusToolCall,
   type ProjectContext
 } from "@/lib/desktop";
@@ -1178,6 +1179,18 @@ export const ChatView = memo(function ChatView() {
         });
       } catch (apiErr) {
         const info = projectInfoRef.current;
+        // Cloud-hosted projects live on the server: save them to this PC first,
+        // then open the local copy.
+        if (window.nexusDesktop?.saveProject) {
+          const synced = await syncProjectToDesktop(pid, info?.name ?? projectNameRef.current ?? "project", rel);
+          if (!synced || synced.ok === false) {
+            throw new Error(synced?.error || "Could not sync the project to this PC");
+          }
+          const label = projectNameRef.current ?? "project";
+          setProjectNote(`Saved ${label} to Documents\\Nexus Projects and opened it`);
+          setTimeout(() => setProjectNote(null), 6000);
+          return;
+        }
         if (!info?.dir || !window.nexusDesktop?.openPath) throw apiErr;
         const sep = info.dir.includes("\\") ? "\\" : "/";
         const target = rel ? `${info.dir}${sep}${rel.replace(/[\\/]+/g, sep)}` : info.dir;
@@ -1307,6 +1320,17 @@ export const ChatView = memo(function ChatView() {
           body: JSON.stringify(rel ? { path: rel } : { folder: true })
         });
       } catch (e) {
+        if (typeof window !== "undefined" && window.nexusDesktop?.saveProject) {
+          try {
+            const synced = await syncProjectToDesktop(proj.id, proj.name, rel || null);
+            if (synced && synced.ok !== false) {
+              return { ok: true, path: synced.path, dir: synced.dir, synced: true };
+            }
+            return { ok: false, error: synced?.error || "Could not sync the project to this PC" };
+          } catch (syncErr) {
+            return { ok: false, error: syncErr instanceof Error ? syncErr.message : String(syncErr) };
+          }
+        }
         return { ok: false, error: e instanceof Error ? e.message : String(e) };
       }
     }

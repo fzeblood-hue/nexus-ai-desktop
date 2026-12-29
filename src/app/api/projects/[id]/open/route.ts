@@ -201,6 +201,24 @@ export async function POST(request: NextRequest, { params }: Params) {
     .maybeSingle();
   if (!project) return NextResponse.json({ error: "Project not found" }, { status: 404 });
 
+  // Hosted deployments store project files on the server, not on the user's PC.
+  // Tell the client to pull the files down and open them locally instead of
+  // trying to launch a folder that only exists inside the server container.
+  const isRemoteHost = Boolean(
+    process.env.RENDER || process.env.VERCEL || process.env.RAILWAY_ENVIRONMENT || process.env.FLY_APP_NAME
+  );
+  if (isRemoteHost) {
+    return NextResponse.json(
+      {
+        error: "Project files are stored on the Nexus server — syncing them to this PC.",
+        code: "REMOTE_PROJECT",
+        name: project.name ?? "project",
+        projectId: id
+      },
+      { status: 409 }
+    );
+  }
+
   let body: Record<string, unknown> = {};
   try {
     body = await request.json();

@@ -18,6 +18,7 @@ import {
   X
 } from "lucide-react";
 import { apiFetch } from "@/lib/client-api";
+import { syncProjectToDesktop } from "@/lib/desktop";
 import { Spinner } from "@/components/ui/spinner";
 import { DesktopFeatureNotice, useIsDesktop } from "@/components/ui/desktop-only";
 import { cn, formatRelative } from "@/lib/utils";
@@ -208,6 +209,15 @@ export default function ProjectsPage() {
       });
     } catch (apiErr) {
       try {
+        // Cloud-hosted projects live on the server — download them to this PC
+        // first, then open the local copy.
+        if (window.nexusDesktop?.saveProject) {
+          const synced = await syncProjectToDesktop(project.id, project.name, rel);
+          if (!synced || synced.ok === false) {
+            throw new Error(synced?.error || "Could not sync the project to this PC");
+          }
+          return;
+        }
         const bridge = window.nexusDesktop?.openPath;
         if (!bridge || !project.dir) throw apiErr;
         const sep = project.dir.includes("\\") ? "\\" : "/";

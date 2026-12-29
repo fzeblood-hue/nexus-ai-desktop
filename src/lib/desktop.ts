@@ -50,6 +50,12 @@ export interface NexusDesktopBridge {
   openSetup?(): Promise<boolean>;
   /** Opens a file or folder on this computer with the OS default app (Explorer/browser). */
   openPath?(target: string): Promise<{ ok: boolean; path?: string; error?: string }>;
+  /** Saves a cloud project's files to this PC (Documents/Nexus Projects) and opens it. */
+  saveProject?(payload: {
+    name: string;
+    files: { path: string; content: string }[];
+    openRel?: string | null;
+  }): Promise<{ ok: boolean; path?: string; dir?: string; error?: string }>;
   /** Shows/hides the taskbar "AI is working" progress state and title label. */
   setActivity?(working: boolean, label?: string): Promise<boolean> | void;
 }
@@ -108,6 +114,29 @@ export const BUILTIN_TOOLS: NexusToolName[] = [
 
 export function isBuiltinTool(tool: NexusToolName | string): boolean {
   return (BUILTIN_TOOLS as string[]).includes(tool);
+}
+
+/**
+ * Cloud projects live on the server. Pull their files down to this PC and open
+ * them in Explorer / the default app via the desktop bridge.
+ */
+export async function syncProjectToDesktop(
+  projectId: string,
+  fallbackName: string,
+  openRel: string | null
+): Promise<{ ok: boolean; path?: string; dir?: string; error?: string }> {
+  const save = typeof window !== "undefined" ? window.nexusDesktop?.saveProject : undefined;
+  if (!save) return { ok: false, error: "Desktop app required to open files on this PC" };
+  const res = await fetch(`/api/projects/${projectId}`);
+  if (!res.ok) return { ok: false, error: `Could not read the project (${res.status})` };
+  const data = (await res.json().catch(() => ({}))) as {
+    project?: { name?: string };
+    files?: { path?: string; content?: string | null }[];
+  };
+  const files = (data.files ?? [])
+    .filter((f) => typeof f.path === "string" && typeof f.content === "string")
+    .map((f) => ({ path: f.path as string, content: f.content as string }));
+  return await save({ name: data.project?.name || fallbackName, files, openRel });
 }
 
 function isToolName(v: unknown): v is NexusToolName {
