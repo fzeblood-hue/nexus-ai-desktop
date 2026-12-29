@@ -36,6 +36,7 @@ const TOOL_META: Record<string, { label: string; icon: typeof Wrench }> = {
   make_dir: { label: "Create folder", icon: FolderOpen },
   run_command: { label: "Run command", icon: Terminal },
   open_app: { label: "Open app", icon: Play },
+  install_app: { label: "Install app", icon: Play },
   open_external: { label: "Open website", icon: Globe },
   open_path: { label: "Open path", icon: FolderOpen },
   screenshot: { label: "Take screenshot", icon: Search },

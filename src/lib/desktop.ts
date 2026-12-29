@@ -17,6 +17,7 @@ export type NexusToolName =
   | "clipboard_write"
   | "open_path"
   | "open_app"
+  | "install_app"
   | "open_external"
   | "pick_directory"
   | "pick_file"
@@ -80,6 +81,7 @@ const TOOL_LABELS: Record<NexusToolName, string> = {
   clipboard_write: "Write to the clipboard",
   open_path: "Open a file or folder",
   open_app: "Launch an app on this computer",
+  install_app: "Install an app on this computer with winget",
   open_external: "Open a URL in the browser",
   pick_directory: "Open a folder picker",
   pick_file: "Open a file picker",
@@ -387,7 +389,11 @@ function pickHtmlEntry(files: string[]): string | null {
  * When a project is attached, "open the file" / "open the folder" / "open index.html"
  * resolve to the real project files.
  */
-export function parseDirectDesktopCommand(raw: string, project?: ProjectContext | null): NexusToolCall | null {
+export function parseDirectDesktopCommand(
+  raw: string,
+  project?: ProjectContext | null,
+  lastApp?: string | null
+): NexusToolCall | null {
   const text = raw.trim().replace(/[.!?]+$/, "");
   if (!text) return null;
   const lower = text.toLowerCase().replace(/\s+/g, " ");
@@ -481,11 +487,41 @@ export function parseDirectDesktopCommand(raw: string, project?: ProjectContext 
     return { tool: "run_command", args: { command: runMatch[1] } };
   }
 
+  // Trailing conversational filler is never part of an app name.
+  const stripTail = (s: string) =>
+    s.replace(/\s+(?:then|now|please|for me|too|as well|right now)$/i, "").trim();
+
+  // "install virtualbox" / "download and install X" → winget install on the desktop.
+  const installMatch = lower.match(/^(?:please\s+)?(?:download\s+(?:and\s+)?)?install\s+(?:the\s+)?(.+)$/);
+  if (installMatch) {
+    let name = stripTail(installMatch[1].trim());
+    if (/^(?:it|that|this|the app|the program|the game)$/i.test(name)) {
+      if (!lastApp) return null;
+      name = lastApp;
+    }
+    if (name && /^[a-z0-9 ._+&:-]+$/i.test(name) && name.length <= 60) {
+      return { tool: "install_app", args: { name } };
+    }
+  }
+
+  // "open it" / "launch it then" / "open that up" — a pronoun means the app we
+  // just installed or opened, never an app literally named "it then".
+  if (
+    /^(?:open|launch|start|run|show)\s+(?:it|that|this|the app|the program|the game)(?:\s+(?:up|then|now|please|for me))*$/.test(
+      lower
+    )
+  ) {
+    return lastApp ? { tool: "open_app", args: { name: lastApp } } : null;
+  }
+
   // Open a URL / site
   const openMatch = lower.match(/^(?:open|launch|visit|go to|start)\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+(?:app|application|website|site|page))?$/);
   if (openMatch) {
     let target = openMatch[1].trim();
-    target = target.replace(/^(my|the)\s+/, "");
+    target = stripTail(target.replace(/^(my|the)\s+/, ""));
+    if (/^(?:it|that|this|the app|the program|the game)$/i.test(target)) {
+      return lastApp ? { tool: "open_app", args: { name: lastApp } } : null;
+    }
 
     const mapped = SITE_URLS[target];
     if (mapped) return { tool: "open_external", args: { url: mapped } };
@@ -533,6 +569,10 @@ export function summarizeDesktopResult(call: NexusToolCall, res: Record<string, 
         }`;
       }
       return `Launched ${label}${res.process ? ` (${String(res.process)})` : ""}.`;
+    }
+    case "install_app": {
+      const label = String(res.name ?? call.args.name ?? "app");
+      return `Installed ${label}${res.id ? ` (${String(res.id)})` : ""}.`;
     }
     case "screenshot":
       return "Captured your screen.";

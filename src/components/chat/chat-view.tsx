@@ -375,6 +375,13 @@ export const ChatView = memo(function ChatView() {
   const toolApprovalRef = useRef<{ resolve: (v: boolean) => void } | null>(null);
   // Remembered from "Always allow" — persists across reloads until reset in Settings.
   const allowAllToolsRef = useRef(isAutoApproveEnabled());
+  // Last app installed/opened this session — resolves "open it then" to a real app name.
+  const lastAppRef = useRef<string | null>(null);
+  const rememberApp = useCallback((name: unknown) => {
+    if (typeof name === "string" && name.trim() && !/^(it|that|this|then)$/i.test(name.trim())) {
+      lastAppRef.current = name.trim();
+    }
+  }, []);
 
   // Scroll state — never yank the user while they read; offer a jump button instead.
   const [showScrollBtn, setShowScrollBtn] = useState(false);
@@ -1463,7 +1470,9 @@ export const ChatView = memo(function ChatView() {
     async (history: IncomingMessage[], assistantId: string, regenerate: boolean) => {
       let full = await runCompletion(history, assistantId, regenerate);
       const lastUser = [...history].reverse().find((m) => m.role === "user");
-      const projectDirect = lastUser ? parseDirectDesktopCommand(lastUser.content, projectInfoRef.current) : null;
+      const projectDirect = lastUser
+        ? parseDirectDesktopCommand(lastUser.content, projectInfoRef.current, lastAppRef.current)
+        : null;
 
       // Project file/folder asks ("open the file", "open index.html", "open the folder")
       // always run directly when the model didn't call a tool — models tend to just
@@ -1611,6 +1620,9 @@ export const ChatView = memo(function ChatView() {
             resultText = JSON.stringify(result);
           }
         } else {
+          if (call.tool === "open_app" || call.tool === "install_app") {
+            rememberApp(call.args.name ?? call.args.id);
+          }
           resultText = await executeDesktopTool(call);
         }
         if (mediaOut) attachMediaToAssistant(currentAssistantId, mediaOut);
@@ -1679,6 +1691,7 @@ export const ChatView = memo(function ChatView() {
       runImageGeneration,
       attachMediaToAssistant,
       attachProjectPreview,
+      rememberApp,
       modelId,
       currentModel
     ]
@@ -1869,7 +1882,7 @@ export const ChatView = memo(function ChatView() {
     // model that might refuse or just describe the action.
     const directCandidate =
       images.length === 0 && attachments.length === 0
-        ? parseDirectDesktopCommand(rawInput, projectInfoRef.current)
+        ? parseDirectDesktopCommand(rawInput, projectInfoRef.current, lastAppRef.current)
         : null;
     const direct =
       directCandidate &&
@@ -1892,6 +1905,9 @@ export const ChatView = memo(function ChatView() {
       }
       let replyText = "";
       try {
+        if (direct.tool === "open_app" || direct.tool === "install_app") {
+          rememberApp(direct.args.name);
+        }
         const parsed = await runDirectTool(direct);
         if (direct.tool === "screenshot" && parsed.ok === true && typeof parsed.dataUrl === "string") {
           replyText = "Captured your screen.";
