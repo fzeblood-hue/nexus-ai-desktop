@@ -69,8 +69,37 @@ export default function ProjectsPage() {
   const loadProjects = useCallback(async () => {
     try {
       const res = await apiFetch<{ projects: ProjectSummary[] }>("/api/projects");
-      setProjects(res.projects ?? []);
-      setSelectedId((prev) => prev ?? res.projects?.[0]?.id ?? null);
+      const list = [...(res.projects ?? [])];
+      // Desktop app: re-register project folders that live on this PC but are
+      // missing from the server (its disk resets on Render restarts/deploys),
+      // so the project list matches Documents/Nexus Projects.
+      const bridge = typeof window !== "undefined" ? window.nexusDesktop : undefined;
+      if (bridge?.listLocalProjects) {
+        try {
+          const local = await bridge.listLocalProjects();
+          const known = new Set(list.map((p) => p.name.trim().toLowerCase()));
+          for (const lp of local?.projects ?? []) {
+            const key = lp.name.trim().toLowerCase();
+            if (!key || known.has(key)) continue;
+            const created = await apiFetch<{ project: ProjectSummary }>("/api/projects", {
+              method: "POST",
+              body: JSON.stringify({ name: lp.name })
+            });
+            for (const f of lp.files ?? []) {
+              await apiFetch(`/api/projects/${created.project.id}/files`, {
+                method: "POST",
+                body: JSON.stringify(f)
+              }).catch(() => {});
+            }
+            list.unshift({ ...created.project, file_count: lp.files?.length ?? 0 });
+            known.add(key);
+          }
+        } catch {
+          // local folder scan is best-effort
+        }
+      }
+      setProjects(list);
+      setSelectedId((prev) => prev ?? list[0]?.id ?? null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load projects");
     } finally {

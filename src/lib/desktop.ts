@@ -58,6 +58,12 @@ export interface NexusDesktopBridge {
     openRel?: string | null;
     open?: boolean;
   }): Promise<{ ok: boolean; path?: string; dir?: string; error?: string }>;
+  /** Lists project folders already on this PC (Documents/Nexus Projects/*). */
+  listLocalProjects?(): Promise<{
+    ok: boolean;
+    root?: string;
+    projects?: { name: string; files: { path: string; content: string }[] }[];
+  }>;
   /** Shows/hides the taskbar "AI is working" progress state and title label. */
   setActivity?(working: boolean, label?: string): Promise<boolean> | void;
 }
