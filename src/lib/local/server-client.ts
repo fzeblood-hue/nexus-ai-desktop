@@ -42,8 +42,75 @@ export function publicUser(row: LocalRow) {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Signed (stateless) session tokens                                   */
+/*                                                                     */
+/* The local DB lives on disk; on ephemeral hosts (Render free) a      */
+/* container restart wipes it and every plain DB session is lost,      */
+/* signing people out on every wake. A signed token carries the user   */
+/* id/email/expiry itself, HMAC'd with a stable secret from env, so a  */
+/* valid cookie survives server restarts. The DB session row is still  */
+/* written for backwards compatibility and untouched tables.           */
+/* ------------------------------------------------------------------ */
+
+function sessionSecret(): string {
+  return (
+    process.env.NEXUS_SESSION_SECRET ||
+    process.env.GOOGLE_CLIENT_SECRET ||
+    "nexus-local-session-secret-v1"
+  );
+}
+
+interface SignedPayload {
+  uid: string;
+  email: string;
+  name: string;
+  exp: number;
+}
+
+function signBody(body: string): string {
+  return crypto.createHmac("sha256", sessionSecret()).update(body).digest("base64url");
+}
+
+function signSessionToken(user: LocalRow): string {
+  const meta = (user.user_metadata as Record<string, unknown> | undefined) ?? {};
+  const payload: SignedPayload = {
+    uid: String(user.id ?? ""),
+    email: String(user.email ?? ""),
+    name: String((meta.full_name as string) ?? (user.full_name as string) ?? ""),
+    exp: Date.now() + SESSION_TTL_MS
+  };
+  const body = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
+  return `v2.${body}.${signBody(body)}`;
+}
+
+function verifySignedToken(token: string): SignedPayload | null {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "v2") return null;
+  const [, body, sig] = parts;
+  const expected = signBody(body);
+  try {
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf-8")) as SignedPayload;
+    if (!payload || typeof payload.uid !== "string" || typeof payload.exp !== "number") return null;
+    if (payload.exp < Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
 export function createSession(db: LocalDb, userId: string) {
-  const token = crypto.randomBytes(32).toString("hex");
+  const user = db.users.find((u) => u.id === userId);
+  const token = user
+    ? signSessionToken(user)
+    : crypto.randomBytes(32).toString("hex");
   db.sessions.push({
     token,
     user_id: userId,
@@ -57,10 +124,39 @@ export function userFromToken(token: string | undefined | null) {
   if (!token) return null;
   const db = readDb();
   const session = db.sessions.find((s) => s.token === token);
-  if (!session) return null;
-  if (new Date(session.expires_at as string).getTime() < Date.now()) return null;
-  const user = db.users.find((u) => u.id === session.user_id);
-  if (!user) return null;
+  if (session) {
+    if (new Date(session.expires_at as string).getTime() >= Date.now()) {
+      const user = db.users.find((u) => u.id === session.user_id);
+      if (user) return user;
+    }
+  }
+  // Fall back to the stateless signed token: survives ephemeral DB wipes.
+  const payload = verifySignedToken(token);
+  if (!payload) return null;
+  let user = db.users.find((u) => u.id === payload.uid);
+  if (!user && payload.email) {
+    user = db.users.find((u) => (u.email as string) === payload.email);
+  }
+  if (!user) {
+    // DB was wiped (server restart on ephemeral disk). Recreate the user row
+    // from the signed claims so the signed-in session keeps working.
+    user = {
+      id: payload.uid,
+      email: payload.email,
+      created_at: nowIso(),
+      last_sign_in_at: nowIso(),
+      user_metadata: { full_name: payload.name || payload.email.split("@")[0] || "Member" }
+    };
+    db.users.push(user);
+    db.profiles.push({
+      id: newId(),
+      user_id: payload.uid,
+      full_name: (user.user_metadata as Record<string, unknown>).full_name,
+      avatar_url: null,
+      created_at: nowIso()
+    });
+    writeDb(db);
+  }
   return user;
 }
 
