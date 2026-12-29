@@ -161,7 +161,9 @@ function launch(command: string, args: string[]): Promise<void> {
 
 async function openWithSystemDefault(url: string): Promise<void> {
   if (process.platform === "win32") {
-    await launch("cmd", ["/c", "start", "", url]);
+    // rundll32 takes the URL as a single argv entry with no shell involved, so
+    // `&`/`|` inside a URL cannot break out as a cmd.exe command.
+    await launch("rundll32.exe", ["url.dll,FileProtocolHandler", url]);
   } else if (process.platform === "darwin") {
     await launch("open", [url]);
   } else {
@@ -184,6 +186,9 @@ export async function POST(request: NextRequest) {
   const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
   if (!rawUrl || rawUrl.length > 2048) {
     return NextResponse.json({ error: "A valid URL is required" }, { status: 400 });
+  }
+  if (/[\u0000-\u001f\u007f]/.test(rawUrl)) {
+    return NextResponse.json({ error: "Invalid URL" }, { status: 400 });
   }
 
   let target: URL;

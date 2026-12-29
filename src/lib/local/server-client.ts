@@ -355,13 +355,24 @@ interface StorageBucket {
   remove(paths: string[]): Promise<{ data: null; error: null }>;
 }
 
+/** Resolve a storage path strictly inside uploads/<bucket> — no traversal. */
+function safeStoragePath(bucket: string, relPath: string): string | null {
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(bucket)) return null;
+  if (typeof relPath !== "string" || !relPath || relPath.includes("\0")) return null;
+  const base = path.resolve(uploadsDir(), bucket);
+  const full = path.resolve(base, relPath);
+  if (full !== base && !full.startsWith(base + path.sep)) return null;
+  return full;
+}
+
 function createStorage(): { from(bucket: string): StorageBucket } {
   return {
     from(bucket: string): StorageBucket {
       return {
         async upload(relPath: string, bytes: Uint8Array | Buffer) {
           try {
-            const full = path.join(uploadsDir(), bucket, relPath);
+            const full = safeStoragePath(bucket, relPath);
+            if (!full) return { data: null, error: { message: "Invalid storage path" } };
             fs.mkdirSync(path.dirname(full), { recursive: true });
             fs.writeFileSync(full, bytes);
             return { data: { path: relPath }, error: null };
@@ -372,7 +383,9 @@ function createStorage(): { from(bucket: string): StorageBucket } {
         async remove(paths: string[]) {
           for (const relPath of paths) {
             try {
-              fs.rmSync(path.join(uploadsDir(), bucket, relPath), { force: true });
+              const full = safeStoragePath(bucket, relPath);
+              if (!full) continue;
+              fs.rmSync(full, { force: true });
             } catch {
               // best-effort
             }

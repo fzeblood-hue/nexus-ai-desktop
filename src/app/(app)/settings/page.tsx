@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/client-api";
 import type { ProfileRow } from "@/lib/types";
 import { Spinner } from "@/components/ui/spinner";
@@ -12,6 +12,8 @@ export default function ProfileSettingsPage() {
   const [avatarUrl, setAvatarUrl] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   useEffect(() => {
@@ -29,6 +31,40 @@ export default function ProfileSettingsPage() {
       }
     })();
   }, []);
+
+  const uploadAvatar = async (file: File) => {
+    setUploading(true);
+    setMessage(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await apiFetch<{ profile: ProfileRow }>("/api/profile/avatar", {
+        method: "POST",
+        body: fd
+      });
+      setProfile(res.profile);
+      setAvatarUrl(res.profile?.avatar_url ?? "");
+      setMessage({ kind: "ok", text: "Profile picture updated." });
+    } catch (e) {
+      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Failed to upload profile picture" });
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const removeAvatar = async () => {
+    setUploading(true);
+    setMessage(null);
+    try {
+      await apiFetch<{ profile: ProfileRow }>("/api/profile/avatar", { method: "DELETE" });
+      setAvatarUrl("");
+      setMessage({ kind: "ok", text: "Profile picture removed." });
+    } catch (e) {
+      setMessage({ kind: "err", text: e instanceof Error ? e.message : "Failed to remove profile picture" });
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,12 +96,14 @@ export default function ProfileSettingsPage() {
 
   return (
     <div className="panel p-6">
-      <div className="mb-6 flex items-center gap-4">
+      <div className="mb-6 flex flex-wrap items-center gap-4">
         {avatarUrl ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img
+            key={avatarUrl.slice(0, 64)}
             src={avatarUrl}
             alt="Avatar"
+            referrerPolicy="no-referrer"
             className="h-14 w-14 rounded-full border border-ink-700 object-cover"
           />
         ) : (
@@ -73,9 +111,41 @@ export default function ProfileSettingsPage() {
             {initials}
           </span>
         )}
-        <div>
+        <div className="min-w-0">
           <h2 className="text-base font-semibold">Profile</h2>
           <p className="text-sm text-muted">How you appear across Nexus AI.</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void uploadAvatar(file);
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploading}
+              className="rounded-lg border border-ink-700/70 bg-ink-800/60 px-2.5 py-1 text-xs font-medium text-fg transition hover:border-violet-500/50 hover:bg-violet-600/20 disabled:opacity-50"
+            >
+              {uploading ? "Uploading…" : "Upload photo / GIF"}
+            </button>
+            {avatarUrl && (
+              <button
+                type="button"
+                onClick={() => void removeAvatar()}
+                disabled={uploading}
+                className="rounded-lg px-2 py-1 text-xs text-muted transition hover:text-red-300 disabled:opacity-50"
+              >
+                Remove
+              </button>
+            )}
+          </div>
+          <p className="mt-1 text-[11px] text-muted">PNG, JPG, WebP or animated GIF · up to 3 MB.</p>
         </div>
       </div>
 

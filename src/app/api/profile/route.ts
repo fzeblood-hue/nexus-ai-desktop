@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { isValidAvatarDataUrl } from "@/lib/file-validation";
+import { normalizeName } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
 
@@ -40,14 +42,35 @@ export async function PATCH(request: NextRequest) {
 
   const updates: Record<string, unknown> = {};
   if (typeof body.full_name === "string") {
-    updates.full_name = body.full_name.trim().slice(0, 100);
+    updates.full_name = normalizeName(body.full_name);
   }
   if (typeof body.avatar_url === "string") {
     const url = body.avatar_url.trim();
-    if (url && !/^https?:\/\//.test(url)) {
-      return NextResponse.json({ error: "Avatar URL must start with http(s)://" }, { status: 400 });
+    if (!url) {
+      updates.avatar_url = null;
+    } else if (url.startsWith("data:")) {
+      if (!isValidAvatarDataUrl(url)) {
+        return NextResponse.json({ error: "Uploaded image is not a valid PNG, JPG, WebP, or GIF" }, { status: 400 });
+      }
+      updates.avatar_url = url;
+    } else {
+      if (url.length > 500) {
+        return NextResponse.json({ error: "Avatar URL is too long" }, { status: 400 });
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        return NextResponse.json({ error: "Avatar URL must start with http(s)://" }, { status: 400 });
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return NextResponse.json({ error: "Avatar URL must start with http(s)://" }, { status: 400 });
+      }
+      if (parsed.username || parsed.password) {
+        return NextResponse.json({ error: "Avatar URL must not contain credentials" }, { status: 400 });
+      }
+      updates.avatar_url = parsed.toString();
     }
-    updates.avatar_url = url.slice(0, 500) || null;
   }
 
   if (Object.keys(updates).length === 0) {

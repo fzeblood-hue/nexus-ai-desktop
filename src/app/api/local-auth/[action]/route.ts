@@ -248,10 +248,10 @@ export async function POST(request: NextRequest, { params }: Params) {
     const current = userFromToken(token);
     if (!current) return noStore(request, { error: "Not signed in." }, 401);
 
-    const password = typeof body.password === "string" ? body.password : undefined;
+    const password = typeof body.password === "string" ? capPassword(body.password) : undefined;
     const data = typeof body.data === "object" && body.data !== null ? (body.data as Record<string, unknown>) : undefined;
 
-    if (password !== undefined && password.length < 8) {
+    if (password !== undefined && password.length < MIN_PASSWORD_LENGTH) {
       return noStore(request, { error: "Password must be at least 8 characters." }, 400);
     }
 
@@ -261,14 +261,20 @@ export async function POST(request: NextRequest, { params }: Params) {
 
     if (password !== undefined) db.users[idx].password_hash = hashPassword(password);
     if (data) {
-      const meta = { ...((db.users[idx].user_metadata as Record<string, unknown> | undefined) ?? {}), ...data };
-      db.users[idx].user_metadata = meta;
-      if (typeof data.full_name === "string") {
-        db.users[idx].full_name = data.full_name;
-        const pIdx = db.profiles.findIndex((p) => p.id === current.id);
-        if (pIdx >= 0) {
-          db.profiles[pIdx].full_name = data.full_name;
-          db.profiles[pIdx].updated_at = nowIso();
+      // Only known profile fields may be written — never merge arbitrary keys
+      // the client sends into the user record.
+      const safeData: Record<string, unknown> = {};
+      if (typeof data.full_name === "string") safeData.full_name = normalizeName(data.full_name);
+      if (Object.keys(safeData).length > 0) {
+        const meta = { ...((db.users[idx].user_metadata as Record<string, unknown> | undefined) ?? {}), ...safeData };
+        db.users[idx].user_metadata = meta;
+        if (typeof safeData.full_name === "string") {
+          db.users[idx].full_name = safeData.full_name;
+          const pIdx = db.profiles.findIndex((p) => p.id === current.id);
+          if (pIdx >= 0) {
+            db.profiles[pIdx].full_name = safeData.full_name;
+            db.profiles[pIdx].updated_at = nowIso();
+          }
         }
       }
     }

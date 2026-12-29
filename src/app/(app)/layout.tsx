@@ -28,7 +28,13 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     "";
 
   return (
-    <AppShell user={{ email: user.email ?? "", name: profile?.full_name || metaName }}>
+    <AppShell
+      user={{
+        email: user.email ?? "",
+        name: profile?.full_name || metaName,
+        avatarUrl: (profile?.avatar_url as string | null | undefined) ?? null
+      }}
+    >
       {children}
     </AppShell>
   );

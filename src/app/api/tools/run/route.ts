@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "node:child_process";
+import dns from "node:dns/promises";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,6 +16,10 @@ export const dynamic = "force-dynamic";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+// Shell commands from chat are off unless the operator explicitly opts in.
+// On a hosted server an arbitrary shell command could read other users' data,
+// the app source, or environment secrets.
+const PROJECT_COMMANDS_ENABLED = process.env.NEXUS_ENABLE_PROJECT_COMMANDS === "1";
 const MAX_FETCH_CHARS = 15_000;
 const MAX_READ_CHARS = 12_000;
 const MAX_FETCH_BYTES = 600_000;
@@ -162,6 +168,57 @@ async function runWebSearch(query: string): Promise<Record<string, unknown>> {
   }
 }
 
+function isPrivateIp(ip: string): boolean {
+  const addr = ip.toLowerCase();
+  if (net.isIPv4(addr)) {
+    const [a, b] = addr.split(".").map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(addr)) {
+    const bare = addr.replace(/^\[|\]$/g, "");
+    if (bare === "::" || bare === "::1") return true;
+    if (bare.startsWith("fc") || bare.startsWith("fd") || bare.startsWith("fe8") || bare.startsWith("fe9") || bare.startsWith("fea") || bare.startsWith("feb")) return true;
+    if (bare.startsWith("::ffff:")) {
+      const mapped = bare.slice(7);
+      if (net.isIPv4(mapped)) return isPrivateIp(mapped);
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+async function assertPublicUrl(parsed: URL): Promise<string | null> {
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "Only http:// and https:// URLs can be fetched.";
+  }
+  if (parsed.username || parsed.password) return "URL credentials are not allowed.";
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return "Invalid URL";
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    return "Internal hosts cannot be fetched.";
+  }
+  if (net.isIP(host)) {
+    return isPrivateIp(host) ? "Internal addresses cannot be fetched." : null;
+  }
+  try {
+    const addrs = await dns.lookup(host, { all: true, verbatim: true });
+    if (addrs.length === 0) return "Could not resolve that host.";
+    if (addrs.some((a) => isPrivateIp(a.address))) return "Internal addresses cannot be fetched.";
+  } catch {
+    return "Could not resolve that host.";
+  }
+  return null;
+}
+
 async function runWebFetch(rawUrl: string): Promise<Record<string, unknown>> {
   let url = rawUrl.trim();
   if (!/^https?:\/\//i.test(url)) {
@@ -174,28 +231,48 @@ async function runWebFetch(rawUrl: string): Promise<Record<string, unknown>> {
   } catch {
     return { ok: false, error: "Invalid URL" };
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, error: "Only http:// and https:// URLs can be fetched." };
-  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
   try {
-    const res = await fetch(parsed.toString(), {
-      headers: { "User-Agent": UA, Accept: "text/html,application/json,text/plain,*/*" },
-      signal: controller.signal,
-      redirect: "follow",
-      cache: "no-store"
-    });
+    // Follow redirects manually and re-check each hop so a public URL cannot
+    // bounce the server to localhost / cloud metadata endpoints (SSRF).
+    let current = parsed;
+    let res: Response | null = null;
+    for (let hop = 0; hop < 4; hop++) {
+      const blocked = await assertPublicUrl(current);
+      if (blocked) return { ok: false, error: blocked };
+      res = await fetch(current.toString(), {
+        headers: { "User-Agent": UA, Accept: "text/html,application/json,text/plain,*/*" },
+        signal: controller.signal,
+        redirect: "manual",
+        cache: "no-store"
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (!loc) break;
+        let next: URL;
+        try {
+          next = new URL(loc, current);
+        } catch {
+          return { ok: false, error: "Invalid redirect URL" };
+        }
+        current = next;
+        continue;
+      }
+      break;
+    }
+    if (!res) return { ok: false, error: "Fetch failed" };
+    const finalUrl = current.toString();
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
     const raw = (await res.text()).slice(0, MAX_FETCH_BYTES);
     if (!res.ok) return { ok: false, error: `Page returned HTTP ${res.status}` };
     if (contentType.includes("html") || /<html|<body|<div/i.test(raw.slice(0, 2000))) {
       const { title, text } = htmlToText(raw);
-      return { ok: true, url: res.url || url, title, text: text.slice(0, MAX_FETCH_CHARS) };
+      return { ok: true, url: finalUrl, title, text: text.slice(0, MAX_FETCH_CHARS) };
     }
     return {
       ok: true,
-      url: res.url || url,
+      url: finalUrl,
       title: "",
       text: raw.replace(/\s+\n/g, "\n").trim().slice(0, MAX_FETCH_CHARS)
     };
@@ -282,14 +359,22 @@ function runProjectShell(
   if (!fs.existsSync(cwd)) {
     return Promise.resolve({ ok: false, exitCode: null, stdout: "", stderr: "", cwd, error: `Working folder does not exist: ${cwdRel}` });
   }
+  // Never inherit the server's environment — it holds OAuth secrets, provider
+  // keys, and tokens a project command has no business reading.
+  const safeEnv: NodeJS.ProcessEnv = { NODE_ENV: process.env.NODE_ENV };
+  for (const key of ["PATH", "HOME", "USERPROFILE", "SystemRoot", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "LANG"]) {
+    const value = process.env[key];
+    if (value !== undefined) safeEnv[key] = value;
+  }
   return new Promise((resolve) => {
     const isWin = process.platform === "win32";
     const child = isWin
       ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
           cwd,
+          env: safeEnv,
           windowsHide: true
         })
-      : spawn("/bin/bash", ["-lc", command], { cwd });
+      : spawn("/bin/bash", ["-lc", command], { cwd, env: safeEnv });
 
     let stdout = "";
     let stderr = "";
@@ -522,13 +607,15 @@ export async function POST(request: NextRequest) {
     let openedPath = "";
 
     if (/^https?:\/\//i.test(rawUrl)) {
+      if (rawUrl.length > 2048) return NextResponse.json({ ok: false, error: "URL is too long." }, { status: 400 });
       targetUrl = rawUrl;
     } else {
       let abs = "";
       const rawPath = typeof args.path === "string" ? args.path.trim() : "";
-      if (rawPath && /^([a-zA-Z]:[\\/]|[\\/])/.test(rawPath) && fs.existsSync(rawPath) && fs.statSync(rawPath).isFile()) {
-        abs = path.resolve(rawPath);
-      } else if (projectId) {
+      if (!projectId) {
+        return NextResponse.json({ ok: false, error: "Only project files or http(s) URLs can be previewed." }, { status: 400 });
+      }
+      {
         const { data: project } = await supabase
           .from("projects")
           .select("id")
@@ -560,8 +647,6 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ ok: false, error: `File not found in the project: ${rel}` });
         }
         abs = candidate;
-      } else if (rawPath && fs.existsSync(rawPath)) {
-        abs = path.resolve(rawPath);
       }
       if (!abs) {
         return NextResponse.json({ ok: false, error: "No project or file to preview." });
@@ -630,6 +715,12 @@ export async function POST(request: NextRequest) {
     }
 
     if (tool === "run_project_command") {
+      if (!PROJECT_COMMANDS_ENABLED) {
+        return NextResponse.json(
+          { ok: false, error: "Running shell commands is disabled on this server." },
+          { status: 403 }
+        );
+      }
       const command = String(args.command ?? "").trim();
       if (!command) return NextResponse.json({ ok: false, error: "Missing command" }, { status: 400 });
       if (!rootDir || !fs.existsSync(rootDir)) {

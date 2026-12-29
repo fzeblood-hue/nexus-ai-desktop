@@ -107,11 +107,15 @@ function CopyablePre({
 
 const MD_COMPONENTS = {
   pre: CopyablePre as never,
-  a: ({ children, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href?: string }) => (
-    <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-      {children}
-    </a>
-  )
+  a: ({ children, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href?: string }) => {
+    const safe = typeof href === "string" && /^(https?:\/\/|mailto:|#|\/)/i.test(href.trim());
+    if (!safe) return <span {...props}>{children}</span>;
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+        {children}
+      </a>
+    );
+  }
 };
 
 /**

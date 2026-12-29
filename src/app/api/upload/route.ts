@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { rateLimit } from "@/lib/rate-limit";
-import { isAllowedFile, isTextMime, sanitizeFilename } from "@/lib/file-validation";
+import { isAllowedFile, isTextMime, sanitizeFilename, validateFileBytes } from "@/lib/file-validation";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -46,6 +46,12 @@ export async function POST(request: NextRequest) {
   }
 
   const bytes = Buffer.from(await file.arrayBuffer());
+  // Never trust the browser-supplied MIME — check the real bytes (blocks HTML/SVG
+  // or executables disguised as an image/text upload).
+  const verified = validateFileBytes(file.type, bytes);
+  if (!verified.ok) {
+    return NextResponse.json({ error: verified.reason || "Invalid file content" }, { status: 400 });
+  }
   const safeName = sanitizeFilename(file.name);
   const path = `${user.id}/${crypto.randomUUID()}-${safeName}`;
 
