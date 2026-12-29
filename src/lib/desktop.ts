@@ -125,8 +125,8 @@ export async function syncProjectToDesktop(
   fallbackName: string,
   openRel: string | null
 ): Promise<{ ok: boolean; path?: string; dir?: string; error?: string }> {
-  const save = typeof window !== "undefined" ? window.nexusDesktop?.saveProject : undefined;
-  if (!save) return { ok: false, error: "Desktop app required to open files on this PC" };
+  const bridge = typeof window !== "undefined" ? window.nexusDesktop : undefined;
+  if (!bridge) return { ok: false, error: "Desktop app required to open files on this PC" };
   const res = await fetch(`/api/projects/${projectId}`);
   if (!res.ok) return { ok: false, error: `Could not read the project (${res.status})` };
   const data = (await res.json().catch(() => ({}))) as {
@@ -136,7 +136,55 @@ export async function syncProjectToDesktop(
   const files = (data.files ?? [])
     .filter((f) => typeof f.path === "string" && typeof f.content === "string")
     .map((f) => ({ path: f.path as string, content: f.content as string }));
-  return await save({ name: data.project?.name || fallbackName, files, openRel });
+  const name = data.project?.name || fallbackName || "project";
+  if (bridge.saveProject) {
+    return await bridge.saveProject({ name, files, openRel });
+  }
+  // Older desktop builds don't expose nexus:save-project — fall back to the
+  // generic tool bridge (write_file / open_path) that every build has.
+  try {
+    const safeName = name
+      .normalize("NFKC")
+      .replace(/[\u0000-\u001f<>:"/\\|?*]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 60)
+      .replace(/[. ]+$/g, "") || "project";
+    const sys = await bridge.invoke("system_info", {});
+    const home = sys && typeof sys.home === "string" ? sys.home : "";
+    if (!home) return { ok: false, error: "Could not resolve your home folder" };
+    const sep = bridge.platform === "win32" ? "\\" : "/";
+    const dirFull = `${home}${sep}Documents${sep}Nexus Projects${sep}${safeName}`;
+    await bridge.invoke("make_dir", { path: dirFull });
+    for (const f of files) {
+      const rel = f.path.replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!rel) continue;
+      const parts = rel.split("/").filter(Boolean);
+      if (parts.some((p) => p === "." || p === ".." || p.includes(":"))) continue;
+      const target = `${dirFull}${sep}${parts.join(sep)}`;
+      const written = await bridge.invoke("write_file", { path: target, content: f.content });
+      if (!written || written.ok === false) {
+        return { ok: false, error: `Could not save ${rel}: ${String(written?.error ?? "unknown error")}` };
+      }
+    }
+    let targetPath = dirFull;
+    if (openRel) {
+      const relParts = openRel.replace(/\\/g, "/").split("/").filter(Boolean);
+      if (relParts.length && !relParts.some((p) => p === "." || p === ".." || p.includes(":"))) {
+        const cand = `${dirFull}${sep}${relParts.join(sep)}`;
+        const exists = await bridge.invoke("read_file", { path: cand });
+        if (exists && exists.ok !== false) targetPath = cand;
+      }
+    }
+    const opened = await bridge.invoke("open_path", { path: targetPath });
+    const openedPath = opened && typeof opened.path === "string" ? opened.path : targetPath;
+    if (!opened || opened.ok === false) {
+      return { ok: false, error: String(opened?.error ?? "Could not open the project folder"), dir: dirFull };
+    }
+    return { ok: true, path: openedPath, dir: dirFull };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "Could not sync the project to this PC" };
+  }
 }
 
 function isToolName(v: unknown): v is NexusToolName {

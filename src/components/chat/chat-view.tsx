@@ -1181,7 +1181,7 @@ export const ChatView = memo(function ChatView() {
         const info = projectInfoRef.current;
         // Cloud-hosted projects live on the server: save them to this PC first,
         // then open the local copy.
-        if (window.nexusDesktop?.saveProject) {
+        if (window.nexusDesktop) {
           const synced = await syncProjectToDesktop(pid, info?.name ?? projectNameRef.current ?? "project", rel);
           if (!synced || synced.ok === false) {
             throw new Error(synced?.error || "Could not sync the project to this PC");
@@ -1191,11 +1191,7 @@ export const ChatView = memo(function ChatView() {
           setTimeout(() => setProjectNote(null), 6000);
           return;
         }
-        if (!info?.dir || !window.nexusDesktop?.openPath) throw apiErr;
-        const sep = info.dir.includes("\\") ? "\\" : "/";
-        const target = rel ? `${info.dir}${sep}${rel.replace(/[\\/]+/g, sep)}` : info.dir;
-        const res = await window.nexusDesktop.openPath(target);
-        if (res && res.ok === false) throw new Error(res.error || "Could not open that path");
+        throw apiErr;
       }
       const label = projectNameRef.current ?? "project";
       setProjectNote(rel ? `Opened ${rel} from ${label}` : `Opened the ${label} folder`);
@@ -1320,7 +1316,7 @@ export const ChatView = memo(function ChatView() {
           body: JSON.stringify(rel ? { path: rel } : { folder: true })
         });
       } catch (e) {
-        if (typeof window !== "undefined" && window.nexusDesktop?.saveProject) {
+        if (typeof window !== "undefined" && window.nexusDesktop) {
           try {
             const synced = await syncProjectToDesktop(proj.id, proj.name, rel || null);
             if (synced && synced.ok !== false) {

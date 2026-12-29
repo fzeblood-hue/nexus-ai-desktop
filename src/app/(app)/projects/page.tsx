@@ -211,19 +211,14 @@ export default function ProjectsPage() {
       try {
         // Cloud-hosted projects live on the server — download them to this PC
         // first, then open the local copy.
-        if (window.nexusDesktop?.saveProject) {
+        if (window.nexusDesktop) {
           const synced = await syncProjectToDesktop(project.id, project.name, rel);
           if (!synced || synced.ok === false) {
             throw new Error(synced?.error || "Could not sync the project to this PC");
           }
           return;
         }
-        const bridge = window.nexusDesktop?.openPath;
-        if (!bridge || !project.dir) throw apiErr;
-        const sep = project.dir.includes("\\") ? "\\" : "/";
-        const target = rel ? `${project.dir}${sep}${rel.replace(/[\\/]+/g, sep)}` : project.dir;
-        const res = await bridge(target);
-        if (res && res.ok === false) throw new Error(res.error || "Could not open that path");
+        throw apiErr;
       } catch (e) {
         setError(e instanceof Error ? e.message : "Could not open the project folder");
       }
