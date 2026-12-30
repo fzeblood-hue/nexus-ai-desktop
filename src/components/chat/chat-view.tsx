@@ -517,6 +517,9 @@ const ChatSession = memo(function ChatSession({
   const [taskHistoryOpen, setTaskHistoryOpen] = useState(false);
   const [workPanelOpen, setWorkPanelOpen] = useState(false);
   const taskAbortRef = useRef<AbortController | null>(null);
+  // One controller per model turn: Stop aborts every completion and tool step
+  // in that turn, not just the fetch that happens to be in flight.
+  const turnAbortRef = useRef<AbortController | null>(null);
   const refreshTaskHistory = useCallback(() => {
     void listTasks()
       .then((tasks) => setTaskHistory(tasks))
@@ -621,7 +624,10 @@ const ChatSession = memo(function ChatSession({
   // Whole-turn busy: stays true across the tool loop (approval waits, commands,
   // follow-up completions) so the UI never claims "Done" mid-turn.
   const [agentBusy, setAgentBusy] = useState(false);
-  const busy = streaming || mediaBusy || agentBusy;
+  // taskRunning is set by the multi-step task engine, which runs outside the
+  // streaming/agent flags. Without it here the Stop button vanished mid-task
+  // while the AI kept working through its plan.
+  const busy = streaming || mediaBusy || agentBusy || taskRunning;
   const activityLabel = streaming ? "Thinking…" : mediaBusy ? "Generating…" : "Working…";
 
   // Publish this session's live state so the sidebar / manager can show active
@@ -1087,12 +1093,21 @@ const ChatSession = memo(function ChatSession({
   }, []);
 
   const runCompletion = useCallback(
-    async (history: IncomingMessage[], assistantId: string, regenerate: boolean, editedUser = false): Promise<string> => {
+    async (
+      history: IncomingMessage[],
+      assistantId: string,
+      regenerate: boolean,
+      editedUser = false,
+      externalSignal?: AbortSignal
+    ): Promise<string> => {
       let resultText = "";
       const turnStart = Date.now();
       let turnMs: number | undefined;
       const controller = new AbortController();
       abortRef.current = controller;
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal?.aborted) controller.abort();
+      else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
       setStreaming(true);
       setError(null);
       setFreeBlocked(null);
@@ -1487,7 +1502,7 @@ const ChatSession = memo(function ChatSession({
           }
         }
       } catch (err) {
-        const isAbort = err instanceof DOMException && err.name === "AbortError";
+        const isAbort = controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError");
         if (!isAbort) {
           const message = err instanceof Error ? err.message : "Something went wrong";
           // FREE MODE blocks render in their own panel with one-click free alternatives.
@@ -1524,7 +1539,8 @@ const ChatSession = memo(function ChatSession({
         }
         clearTimeout(slowTimer);
         setWaitNote(null);
-        abortRef.current = null;
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+        if (abortRef.current === controller) abortRef.current = null;
         setStreaming(false);
       }
       return resultText;
@@ -1883,6 +1899,9 @@ const ChatSession = memo(function ChatSession({
   // tool call it makes, feed the result back, repeat (up to 6 steps).
   const runWithDesktopTools = useCallback(
     async (history: IncomingMessage[], assistantId: string, regenerate: boolean, editedUser = false) => {
+      const turnController = new AbortController();
+      turnAbortRef.current = turnController;
+      const stopped = () => turnController.signal.aborted;
       const lastUser = [...history].reverse().find((m) => m.role === "user");
       const intent = lastUser ? detectConversationIntent(lastUser.content) : "other";
       // Chat / meta questions are not work orders — don't attach or mutate a
@@ -2053,7 +2072,11 @@ const ChatSession = memo(function ChatSession({
         }
       }
 
-      let full = await runCompletion(history, assistantId, regenerate, editedUser);
+      let full = await runCompletion(history, assistantId, regenerate, editedUser, turnController.signal);
+      if (stopped()) {
+        if (turnAbortRef.current === turnController) turnAbortRef.current = null;
+        return;
+      }
       const projectDirect = lastUser
         ? parseDirectDesktopCommand(lastUser.content, projectInfoRef.current, lastAppRef.current)
         : null;
@@ -2063,7 +2086,7 @@ const ChatSession = memo(function ChatSession({
       // describe what to do instead of opening it.
       if (!parseNexusToolCall(full) && projectDirect && projectDirect.tool === "open_path") {
         const approved = await requestToolApproval(projectDirect);
-        if (!approved) return;
+        if (!approved || stopped()) return;
         try {
           const parsed = await runDirectTool(projectDirect);
           applyDirectResult(projectDirect, parsed, assistantId);
@@ -2081,7 +2104,7 @@ const ChatSession = memo(function ChatSession({
         const direct = projectDirect;
         if (direct && (isBuiltinTool(direct.tool) || (desktopReady && controlMode))) {
           const approved = await requestToolApproval(direct);
-          if (!approved) return;
+          if (!approved || stopped()) return;
           try {
             const parsed = await runDirectTool(direct);
             applyDirectResult(direct, parsed, assistantId);
@@ -2099,7 +2122,7 @@ const ChatSession = memo(function ChatSession({
       if (!parseNexusToolCall(full) && projectInfoRef.current && lastUser && parseProjectPreviewIntent(lastUser.content)) {
         const direct: NexusToolCall = { tool: "preview_project", args: {} };
         const approved = await requestToolApproval(direct);
-        if (!approved) return;
+        if (!approved || stopped()) return;
         const parsed = await runDirectTool(direct);
         applyDirectResult(direct, parsed, assistantId);
         return;
@@ -2154,7 +2177,7 @@ const ChatSession = memo(function ChatSession({
       let lastResultStatus: "done" | "error" | "denied" = "done";
       const toolCallCounts = new Map<string, number>();
       for (;;) {
-        if (abortRef.current?.signal.aborted) break;
+        if (stopped() || abortRef.current?.signal.aborted) break;
         const call = parseNexusToolCall(full);
         if (!call) {
           // The model stopped talking without calling a tool. If it announced
@@ -2191,8 +2214,9 @@ const ChatSession = memo(function ChatSession({
                 { role: "assistant", content: full },
                 { role: "user", content: nudge }
               ];
-              full = await runCompletion(convo, contId, false);
+              full = await runCompletion(convo, contId, false, false, turnController.signal);
               currentAssistantId = contId;
+              if (stopped()) break;
               continue;
             }
           }
@@ -2247,6 +2271,16 @@ const ChatSession = memo(function ChatSession({
         setMessages((prev) => [...prev, stepMsg]);
 
         const approved = await requestToolApproval(call);
+        if (stopped()) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === resultId
+                ? { ...m, content: "Stopped by user.", tool: { name: call.tool, status: "error" } }
+                : m
+            )
+          );
+          break;
+        }
         if (
           approved &&
           (call.tool === "write_project_file" ||
@@ -2283,6 +2317,16 @@ const ChatSession = memo(function ChatSession({
             rememberApp(call.args.name ?? call.args.id);
           }
           resultText = await executeDesktopTool(call);
+        }
+        if (stopped()) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === resultId
+                ? { ...m, content: "Stopped by user.", tool: { name: call.tool, status: "error" } }
+                : m
+            )
+          );
+          break;
         }
         if (mediaOut) attachMediaToAssistant(currentAssistantId, mediaOut);
         const preview = resultText.length > 1600 ? resultText.slice(0, 1600) + "\n…[truncated]" : resultText;
@@ -2355,8 +2399,25 @@ const ChatSession = memo(function ChatSession({
           nextAssistant
         ]);
         convo = nextHistory;
-        full = await runCompletion(nextHistory, nextId, false);
+        full = await runCompletion(nextHistory, nextId, false, false, turnController.signal);
         currentAssistantId = nextId;
+        if (stopped()) break;
+      }
+
+      if (stopped()) {
+        const stoppedTask = workTurn ? activeTaskRef.current : null;
+        if (stoppedTask && stoppedTask.status === "active") {
+          stoppedTask.status = "paused";
+          stoppedTask.errors.push("Stopped by user.");
+          stoppedTask.nextPlannedAction =
+            stoppedTask.nextPlannedAction || "Continue from the next unfinished step";
+          if (!stoppedTask.conversationId && conversationIdRef.current) {
+            stoppedTask.conversationId = conversationIdRef.current;
+          }
+          setTask(await saveTask(stoppedTask));
+        }
+        if (turnAbortRef.current === turnController) turnAbortRef.current = null;
+        return;
       }
 
       // The turn built or changed a project page — show the live interactive app
@@ -2388,6 +2449,7 @@ const ChatSession = memo(function ChatSession({
         const savedFinal = await saveTask(finalTask);
         setTask(savedFinal);
       }
+      if (turnAbortRef.current === turnController) turnAbortRef.current = null;
     },
     [
       runCompletion,
@@ -2714,6 +2776,7 @@ const ChatSession = memo(function ChatSession({
       );
       setTask(singleTask);
       setTaskCurrentStep(stepLabel);
+      setAgentBusy(true);
       const approved = await requestToolApproval(direct);
       if (!approved) {
         singleTask.status = "failed";
@@ -2721,6 +2784,7 @@ const ChatSession = memo(function ChatSession({
         const deniedTask = await saveTask(singleTask);
         setTask(deniedTask);
         setTaskCurrentStep(null);
+        setAgentBusy(false);
         updateAssistant({ content: "Okay — I didn't run that action.", turnMs: Date.now() - directStarted });
         if (voiceChatRef.current) speakAssistant("Okay, I didn't run that action.");
         return;
@@ -2777,6 +2841,7 @@ const ChatSession = memo(function ChatSession({
         updateAssistant({ content: replyText, turnMs: Date.now() - directStarted });
         playSound("error");
       }
+      setAgentBusy(false);
       if (voiceChatRef.current) speakAssistant(replyText);
       return;
     }
@@ -2868,9 +2933,24 @@ const ChatSession = memo(function ChatSession({
   };
 
   const stop = () => {
+    // Kill the whole turn: model stream, media stream, task plan, and the
+    // agent-loop controller so no follow-up completion or tool step starts.
+    turnAbortRef.current?.abort();
     abortRef.current?.abort();
     mediaAbortRef.current?.abort();
     taskAbortRef.current?.abort();
+    // A pending approval would otherwise keep the loop parked forever (or let
+    // an "Allow" click run a tool after the user already pressed Stop).
+    if (toolApprovalRef.current) {
+      toolApprovalRef.current.resolve(false);
+      toolApprovalRef.current = null;
+      setPendingTool(null);
+    }
+    try {
+      speakCancelRef.current?.();
+    } catch {
+      // speech cancel is best-effort
+    }
   };
   stopRef.current = stop;
 
