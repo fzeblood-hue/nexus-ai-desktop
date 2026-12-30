@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   Archive,
   ArchiveRestore,
   Check,
@@ -58,6 +59,7 @@ import type { DesktopUpdateStatus } from "@/lib/desktop";
 
 const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/activity", label: "Activity", icon: Activity },
   { href: "/models", label: "Models", icon: Cpu },
   { href: "/compare", label: "Compare", icon: Scale },
   { href: "/settings/free", label: "Free Mode", icon: Gift }

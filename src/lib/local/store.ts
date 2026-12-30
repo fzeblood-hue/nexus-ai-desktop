@@ -23,25 +23,27 @@ export interface LocalDb {
   delete_requests: LocalRow[];
 }
 
-const EMPTY_DB: LocalDb = {
-  users: [],
-  sessions: [],
-  profiles: [],
-  user_preferences: [],
-  custom_instructions: [],
-  conversations: [],
-  messages: [],
-  favorite_models: [],
-  uploaded_files: [],
-  obliterated_settings: [],
-  desktop_links: [],
-  projects: [],
-  project_files: [],
-  project_revisions: [],
-  project_builds: [],
-  model_capability_checks: [],
-  delete_requests: []
-};
+function emptyDb(): LocalDb {
+  return {
+    users: [],
+    sessions: [],
+    profiles: [],
+    user_preferences: [],
+    custom_instructions: [],
+    conversations: [],
+    messages: [],
+    favorite_models: [],
+    uploaded_files: [],
+    obliterated_settings: [],
+    desktop_links: [],
+    projects: [],
+    project_files: [],
+    project_revisions: [],
+    project_builds: [],
+    model_capability_checks: [],
+    delete_requests: []
+  };
+}
 
 export function dataDir() {
   return path.join(process.cwd(), "data");
@@ -59,31 +61,34 @@ export function projectsDir() {
   return path.join(dataDir(), "projects");
 }
 
+/**
+ * Additive-only normalization for the local JSON database.
+ *
+ * Existing rows/arrays are kept as-is (never dropped or rebuilt), missing
+ * known collections default to a fresh empty array, and unknown/legacy
+ * collections are preserved so an older or newer writer never loses data.
+ * Fresh arrays per call prevent accidental cross-request mutation of defaults.
+ */
+export function normalizeLocalDb(parsed: unknown): LocalDb {
+  const db: Record<string, unknown> = { ...emptyDb() };
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key in db) {
+        if (Array.isArray(value)) db[key] = value;
+      } else {
+        db[key] = value;
+      }
+    }
+  }
+  return db as unknown as LocalDb;
+}
+
 export function readDb(): LocalDb {
   try {
     const raw = fs.readFileSync(dbFile(), "utf-8");
-    const parsed = JSON.parse(raw) as Partial<LocalDb>;
-    return { ...EMPTY_DB, ...parsed };
+    return normalizeLocalDb(JSON.parse(raw));
   } catch {
-    return {
-      users: [],
-      sessions: [],
-      profiles: [],
-      user_preferences: [],
-      custom_instructions: [],
-      conversations: [],
-      messages: [],
-      favorite_models: [],
-      uploaded_files: [],
-      obliterated_settings: [],
-      desktop_links: [],
-      projects: [],
-      project_files: [],
-      project_revisions: [],
-      project_builds: [],
-      model_capability_checks: [],
-      delete_requests: []
-    };
+    return emptyDb();
   }
 }
 
