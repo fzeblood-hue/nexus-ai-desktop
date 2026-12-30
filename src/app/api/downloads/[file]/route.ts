@@ -1,8 +1,8 @@
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
-import { findInstaller, installerPartNames, type InstallerArtifact } from "@/lib/installers";
+import { findInstaller, installerPartNames, UPDATE_FEED_FILE, type InstallerArtifact } from "@/lib/installers";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -67,8 +67,43 @@ async function* readSequential(paths: string[]): AsyncGenerator<Buffer> {
   }
 }
 
+/**
+ * electron-updater generic feed manifest. The committed copy in updates/ is
+ * what Render serves; public/downloads/ is preferred locally when present.
+ */
+function resolveUpdateFeed(): { body: string } | { error: string; status: number } {
+  const candidates = [
+    path.join(process.cwd(), "public", "downloads", UPDATE_FEED_FILE),
+    path.join(process.cwd(), "updates", UPDATE_FEED_FILE)
+  ];
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      return { body: readFileSync(candidate, "utf8") };
+    } catch {
+      return { error: "Update feed is not readable on this server", status: 500 };
+    }
+  }
+  return { error: "Update feed is not available on this server", status: 404 };
+}
+
+function updateFeedHeaders(body: string): Headers {
+  return new Headers({
+    "Content-Type": "text/yaml; charset=utf-8",
+    "Content-Length": String(Buffer.byteLength(body, "utf8")),
+    "Cache-Control": "no-store, max-age=0",
+    "X-Content-Type-Options": "nosniff"
+  });
+}
+
 export async function GET(_request: Request, { params }: Params) {
   const { file } = await params;
+  if (file === UPDATE_FEED_FILE) {
+    const feed = resolveUpdateFeed();
+    if ("error" in feed) return NextResponse.json({ error: feed.error }, { status: feed.status });
+    return new Response(feed.body, { status: 200, headers: updateFeedHeaders(feed.body) });
+  }
+
   const artifact = findInstaller(file);
   if (!artifact) return NextResponse.json({ error: "Installer not found" }, { status: 404 });
 
@@ -81,6 +116,12 @@ export async function GET(_request: Request, { params }: Params) {
 
 export async function HEAD(_request: Request, { params }: Params) {
   const { file } = await params;
+  if (file === UPDATE_FEED_FILE) {
+    const feed = resolveUpdateFeed();
+    if ("error" in feed) return new Response(null, { status: feed.status });
+    return new Response(null, { status: 200, headers: updateFeedHeaders(feed.body) });
+  }
+
   const artifact = findInstaller(file);
   if (!artifact) return new Response(null, { status: 404 });
 

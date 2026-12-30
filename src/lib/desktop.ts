@@ -93,6 +93,13 @@ export interface NexusDesktopBridge {
     action: "status" | "analyze" | "request",
     payload?: Record<string, unknown>
   ) => Promise<Record<string, unknown>>;
+  /** Desktop shell auto-update (electron-updater; installed NSIS builds only). */
+  updater?: {
+    status(): Promise<DesktopUpdaterResult>;
+    check(): Promise<DesktopUpdaterResult>;
+    install(): Promise<DesktopUpdaterResult>;
+    onStatus(cb: (status: DesktopUpdateStatus) => void): () => void;
+  };
   /** Local Ollama runtime (status, explicit model pulls, local chat streaming). */
   ollama?: {
     status(): Promise<OllamaBridgeStatus>;
@@ -150,6 +157,39 @@ export interface OllamaBridgeStatus {
     gpus?: { name: string; vramGb?: number | null }[];
   };
   source?: string;
+}
+
+export type DesktopUpdateState =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "ready"
+  | "installing"
+  | "error"
+  | "unsupported";
+
+export interface DesktopUpdateStatus {
+  supported: boolean;
+  reason: string | null;
+  portable: boolean;
+  currentVersion: string;
+  state: DesktopUpdateState;
+  availableVersion: string | null;
+  percent: number | null;
+  transferred: number | null;
+  total: number | null;
+  bytesPerSecond: number | null;
+  lastCheckedAt: string | null;
+  error: string | null;
+  feedUrl: string | null;
+  autoDownload: boolean;
+}
+
+export interface DesktopUpdaterResult {
+  ok: boolean;
+  status?: DesktopUpdateStatus;
+  available?: boolean | null;
+  error?: string;
 }
 
 export interface PersistentTask {

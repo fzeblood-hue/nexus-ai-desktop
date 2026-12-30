@@ -21,6 +21,7 @@ import {
 } from "@/lib/local/server-client";
 import { readDb, writeDb, newId, nowIso, type LocalDb } from "@/lib/local/store";
 import { rateLimit } from "@/lib/rate-limit";
+import { publicOrigin } from "@/lib/local/request-origin";
 import {
   normalizeEmail,
   isValidEmail,
@@ -82,7 +83,10 @@ export async function GET(request: NextRequest, { params }: Params) {
   const { action } = await params;
 
   if (action === "google") {
-    const origin = request.nextUrl.origin;
+    // Behind a TLS proxy nextUrl.origin is the internal bind address
+    // (https://localhost:10000 on Render) — derive the public origin instead,
+    // or Google rejects the OAuth redirect_uri.
+    const origin = publicOrigin(request);
     const cfg = getGoogleConfig();
     if (!cfg) {
       const url = new URL("/login", origin);

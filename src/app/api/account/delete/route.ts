@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/server";
 import { sendEmail, mailConfigured } from "@/lib/mail";
 import { readDb, writeDb, newId, nowIso } from "@/lib/local/store";
+import { publicOrigin } from "@/lib/local/request-origin";
 
 export const dynamic = "force-dynamic";
 
@@ -13,11 +14,7 @@ function hashToken(token: string) {
 }
 
 function siteOrigin(request: NextRequest): string {
-  const configured = process.env.NEXT_PUBLIC_SITE_URL?.trim();
-  if (configured && !configured.includes("localhost") && request.nextUrl.hostname !== "localhost") {
-    return configured.replace(/\/+$/, "");
-  }
-  return request.nextUrl.origin;
+  return publicOrigin(request);
 }
 
 /**

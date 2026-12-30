@@ -25,6 +25,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Scale,
   Search,
   Server,
@@ -53,6 +54,7 @@ import { refreshLocalBackup, reconcileBackup } from "@/lib/backup-client";
 import { useAppActivity } from "@/lib/use-app-activity";
 import { Spinner } from "@/components/ui/spinner";
 import type { ConversationRow } from "@/lib/types";
+import type { DesktopUpdateStatus } from "@/lib/desktop";
 
 const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -97,6 +99,7 @@ export function AppShell({
   const undoDeleteRef = useRef<ConversationRow | null>(null);
   const undoTimer = useRef<number | null>(null);
   const [updateReady, setUpdateReady] = useState(false);
+  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus | null>(null);
   const activity = useAppActivity();
   const liveSessions = useChatSessions();
   const workingByConversation = useMemo(() => {
@@ -155,6 +158,82 @@ export function AppShell({
       // storage unavailable
     }
   }, []);
+
+  // Desktop shell auto-update status. The Electron main process checks the
+  // release feed on launch and every 6 h, auto-downloads, and pushes changes.
+  useEffect(() => {
+    const bridge = typeof window !== "undefined" ? window.nexusDesktop?.updater : undefined;
+    if (!bridge) return;
+    let stopped = false;
+    void bridge
+      .status()
+      .then((res) => {
+        if (!stopped && res?.status) setDesktopUpdate(res.status);
+      })
+      .catch(() => {});
+    const off = bridge.onStatus((status) => {
+      if (!stopped && status) setDesktopUpdate(status);
+    });
+    return () => {
+      stopped = true;
+      off?.();
+    };
+  }, []);
+
+  const desktopUpdateBusy =
+    desktopUpdate?.state === "checking" ||
+    desktopUpdate?.state === "downloading" ||
+    desktopUpdate?.state === "installing";
+  const desktopUpdateLabel = (() => {
+    if (!desktopUpdate) return "Check for app updates";
+    switch (desktopUpdate.state) {
+      case "unsupported":
+        return desktopUpdate.portable ? "App updates: installed build only" : "App updates unavailable";
+      case "checking":
+        return "Checking for app updates…";
+      case "downloading":
+        return `Downloading app update${desktopUpdate.availableVersion ? ` ${desktopUpdate.availableVersion}` : ""}${
+          typeof desktopUpdate.percent === "number" ? ` · ${desktopUpdate.percent}%` : "…"
+        }`;
+      case "ready":
+        return `Restart to install app update${desktopUpdate.availableVersion ? ` ${desktopUpdate.availableVersion}` : ""}`;
+      case "installing":
+        return "Installing app update…";
+      case "error":
+        return "Retry app update check";
+      default:
+        return "Check for app updates";
+    }
+  })();
+  const desktopUpdateTitle =
+    desktopUpdate?.state === "error"
+      ? desktopUpdate.error || "Update check failed"
+      : desktopUpdate?.state === "unsupported"
+        ? desktopUpdate.reason || ""
+        : desktopUpdate?.lastCheckedAt
+          ? `Last checked ${new Date(desktopUpdate.lastCheckedAt).toLocaleString()}`
+          : "Check the release feed for a newer desktop build";
+  const handleDesktopUpdateClick = useCallback(() => {
+    const bridge = typeof window !== "undefined" ? window.nexusDesktop?.updater : undefined;
+    if (!bridge) return;
+    if (desktopUpdate?.state === "ready") {
+      setProfileMenuOpen(false);
+      void bridge
+        .install()
+        .then((res) => {
+          if (res?.status) setDesktopUpdate(res.status);
+        })
+        .catch(() => {});
+      return;
+    }
+    if (desktopUpdateBusy || desktopUpdate?.state === "unsupported") return;
+    void bridge
+      .check()
+      .then((res) => {
+        if (res?.status) setDesktopUpdate(res.status);
+      })
+      .catch(() => {});
+  }, [desktopUpdate?.state, desktopUpdateBusy]);
 
   const setSidebarCollapsed = useCallback((next: boolean) => {
     setCollapsed(next);
@@ -1076,6 +1155,19 @@ export function AppShell({
                   <Server className="h-3.5 w-3.5" /> Server settings
                 </button>
               )}
+              {desktopReady && (
+                <button
+                  type="button"
+                  onClick={handleDesktopUpdateClick}
+                  disabled={desktopUpdateBusy || desktopUpdate?.state === "unsupported"}
+                  title={desktopUpdateTitle}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-muted transition hover:bg-ink-800 hover:text-fg disabled:cursor-default disabled:opacity-60 disabled:hover:bg-transparent disabled:hover:text-muted"
+                  role="menuitem"
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5 shrink-0", (desktopUpdate?.state === "checking" || desktopUpdate?.state === "downloading") && "animate-spin")} />
+                  <span className="min-w-0 flex-1 truncate">{desktopUpdateLabel}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void signOut()}
@@ -1232,22 +1324,49 @@ export function AppShell({
         </main>
       </div>
 
-      {updateReady && (
-        <div className="fixed bottom-5 right-5 z-50 animate-fade-in">
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex items-center gap-3 rounded-full border border-violet-500/50 bg-ink-900/95 px-4 py-2 text-sm shadow-[0_20px_50px_-20px_rgba(0,0,0,0.9)] backdrop-blur"
-          >
-            <span className="text-fg/90">New version ready</span>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="inline-flex min-h-[36px] items-center rounded-full bg-violet-600 px-3.5 text-[13px] font-medium text-white transition hover:bg-violet-500"
+      {(updateReady || desktopUpdate?.state === "ready") && (
+        <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end gap-2 animate-fade-in">
+          {desktopUpdate?.state === "ready" && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-3 rounded-full border border-violet-500/50 bg-ink-900/95 px-4 py-2 text-sm shadow-[0_20px_50px_-20px_rgba(0,0,0,0.9)] backdrop-blur"
             >
-              Reload
-            </button>
-          </div>
+              <span className="text-fg/90">
+                App update{desktopUpdate.availableVersion ? ` ${desktopUpdate.availableVersion}` : ""} ready
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  void window.nexusDesktop?.updater
+                    ?.install()
+                    .then((res) => {
+                      if (res?.status) setDesktopUpdate(res.status);
+                    })
+                    .catch(() => {});
+                }}
+                className="inline-flex min-h-[36px] items-center rounded-full bg-violet-600 px-3.5 text-[13px] font-medium text-white transition hover:bg-violet-500"
+              >
+                Restart &amp; install
+              </button>
+            </div>
+          )}
+          {updateReady && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-3 rounded-full border border-violet-500/50 bg-ink-900/95 px-4 py-2 text-sm shadow-[0_20px_50px_-20px_rgba(0,0,0,0.9)] backdrop-blur"
+            >
+              <span className="text-fg/90">New version ready</span>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex min-h-[36px] items-center rounded-full bg-violet-600 px-3.5 text-[13px] font-medium text-white transition hover:bg-violet-500"
+              >
+                Reload
+              </button>
+            </div>
+          )}
         </div>
       )}
 

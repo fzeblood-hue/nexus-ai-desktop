@@ -53,7 +53,7 @@ export function publicUser(row: LocalRow) {
 /* written for backwards compatibility and untouched tables.           */
 /* ------------------------------------------------------------------ */
 
-function sessionSecret(): string {
+export function sessionSigningSecret(): string {
   return (
     process.env.NEXUS_SESSION_SECRET ||
     process.env.GOOGLE_CLIENT_SECRET ||
@@ -69,7 +69,7 @@ interface SignedPayload {
 }
 
 function signBody(body: string): string {
-  return crypto.createHmac("sha256", sessionSecret()).update(body).digest("base64url");
+  return crypto.createHmac("sha256", sessionSigningSecret()).update(body).digest("base64url");
 }
 
 function signSessionToken(user: LocalRow): string {

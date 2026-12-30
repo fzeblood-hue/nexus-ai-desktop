@@ -14,21 +14,24 @@ export interface InstallerArtifact {
   parts: number;
 }
 
-export const INSTALLER_VERSION = "1.0.0";
+export const INSTALLER_VERSION = "1.0.1";
+
+/** electron-updater generic feed manifest; served at /api/downloads/latest.yml. */
+export const UPDATE_FEED_FILE = "latest.yml";
 
 export const INSTALLER_ARTIFACTS: InstallerArtifact[] = [
   {
-    name: "Nexus-AI-Desktop-Setup-1.0.0.exe",
+    name: "Nexus-AI-Desktop-Setup-1.0.1.exe",
     kind: "installer",
     platform: "Windows",
-    sizeBytes: 122082884,
+    sizeBytes: 122411869,
     parts: 2
   },
   {
-    name: "Nexus-AI-Desktop-1.0.0.exe",
+    name: "Nexus-AI-Desktop-1.0.1.exe",
     kind: "portable",
     platform: "Windows",
-    sizeBytes: 110849245,
+    sizeBytes: 111166349,
     parts: 2
   }
 ];

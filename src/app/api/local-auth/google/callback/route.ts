@@ -16,6 +16,7 @@ import {
   sessionCookieOptions
 } from "@/lib/local/server-client";
 import { createHandoffCode } from "@/lib/local/desktop-auth";
+import { publicOrigin } from "@/lib/local/request-origin";
 import { readDb, writeDb, newId, nowIso, type LocalDb } from "@/lib/local/store";
 
 export const runtime = "nodejs";
@@ -48,7 +49,9 @@ function ensureProfile(db: LocalDb, userId: string, email: string, fullName: str
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
-  const origin = request.nextUrl.origin;
+  // Public origin (not nextUrl.origin, which is the internal bind address
+  // behind Render's proxy) — redirects must land on the host the user is on.
+  const origin = publicOrigin(request);
   const secure = requestIsHttps(request);
   const nextParam = searchParams.get("next");
   const errorParam = searchParams.get("error");
