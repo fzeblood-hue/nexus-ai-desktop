@@ -21,6 +21,7 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/next.config.mjs ./next.config.mjs
+COPY --from=builder /app/installer-parts ./installer-parts
 COPY --from=builder /app/eng.traineddata ./eng.traineddata
 RUN mkdir -p public data data/uploads data/projects
 EXPOSE 3000

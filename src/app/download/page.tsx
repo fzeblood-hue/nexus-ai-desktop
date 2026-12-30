@@ -1,6 +1,4 @@
 import Link from "next/link";
-import fs from "fs";
-import path from "path";
 import {
   ArrowRight,
   ArrowLeft,
@@ -17,6 +15,11 @@ import {
 import { NexusLogo } from "@/components/ui/logo";
 import { Aurora } from "@/components/ui/aurora";
 import { SITE_URL } from "@/lib/site";
+import {
+  INSTALLER_ARTIFACTS,
+  INSTALLER_VERSION,
+  installerDownloadPath
+} from "@/lib/installers";
 import { getSessionUser } from "@/lib/supabase/server";
 
 export const metadata = {
@@ -36,68 +39,16 @@ interface Artifact {
   kind: "installer" | "portable";
 }
 
-function sortArtifacts(list: Artifact[]): Artifact[] {
-  return list.sort((a, b) =>
+function listArtifacts(): Artifact[] {
+  return INSTALLER_ARTIFACTS.map((a) => ({
+    name: a.name,
+    file: installerDownloadPath(a.name),
+    sizeMB: `${(a.sizeBytes / (1024 * 1024)).toFixed(1)} MB`,
+    platform: a.platform,
+    kind: a.kind
+  })).sort((a, b) =>
     a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "installer" ? -1 : 1
   );
-}
-
-function listLocalArtifacts(): Artifact[] {
-  const dir = path.join(process.cwd(), "public", "downloads");
-  try {
-    if (!fs.existsSync(dir)) return [];
-    return fs
-      .readdirSync(dir)
-      .filter((f) => /\.(exe|msi|dmg|zip|AppImage)$/i.test(f))
-      .map((name) => {
-        const stat = fs.statSync(path.join(dir, name));
-        const platform = /\.(exe|msi)$/i.test(name) ? "Windows" : /\.dmg$/i.test(name) ? "macOS" : /AppImage$/i.test(name) ? "Linux" : "Package";
-        const kind: Artifact["kind"] = /setup|installer/i.test(name) ? "installer" : "portable";
-        return {
-          name,
-          file: `/downloads/${encodeURIComponent(name)}`,
-          sizeMB: `${(stat.size / (1024 * 1024)).toFixed(1)} MB`,
-          platform,
-          kind
-        };
-      });
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Hosted builds on the public GitHub release. `public/downloads/` is ignored by
- * git so deployed servers have no local installer — these links keep the page
- * working on the live site. Override with NEXT_PUBLIC_DOWNLOAD_BASE for mirrors.
- */
-const RELEASE_BASE = (
-  process.env.NEXT_PUBLIC_DOWNLOAD_BASE ||
-  "https://github.com/fzeblood-hue/nexus-ai-desktop/releases/download/v1.0.0"
-).replace(/\/+$/, "");
-
-const RELEASE_ARTIFACTS: Artifact[] = [
-  {
-    name: "Nexus-AI-Desktop-Setup-1.0.0.exe",
-    file: `${RELEASE_BASE}/Nexus-AI-Desktop-Setup-1.0.0.exe`,
-    sizeMB: "116 MB",
-    platform: "Windows",
-    kind: "installer"
-  },
-  {
-    name: "Nexus-AI-Desktop-1.0.0.exe",
-    file: `${RELEASE_BASE}/Nexus-AI-Desktop-1.0.0.exe`,
-    sizeMB: "106 MB",
-    platform: "Windows",
-    kind: "portable"
-  }
-];
-
-function listArtifacts(): Artifact[] {
-  const byName = new Map<string, Artifact>();
-  for (const a of RELEASE_ARTIFACTS) byName.set(a.name, a);
-  for (const a of listLocalArtifacts()) byName.set(a.name, a);
-  return sortArtifacts([...byName.values()]);
 }
 
 const capabilities = [
@@ -152,12 +103,8 @@ export default async function DownloadPage() {
     description:
       "Desktop client for Nexus AI with approved local computer control: files, shell commands, screen capture and clipboard.",
     url: `${SITE_URL}/download`,
-    downloadUrl: artifacts[0]
-      ? /^https?:\/\//.test(artifacts[0].file)
-        ? artifacts[0].file
-        : `${SITE_URL}${artifacts[0].file}`
-      : `${SITE_URL}/download`,
-    softwareVersion: "1.0.0",
+    downloadUrl: artifacts[0] ? `${SITE_URL}${artifacts[0].file}` : `${SITE_URL}/download`,
+    softwareVersion: INSTALLER_VERSION,
     offers: { "@type": "Offer", price: "0", priceCurrency: "USD" }
   };
 
@@ -241,7 +188,7 @@ export default async function DownloadPage() {
             </div>
           )}
           <p className="text-xs text-muted/70">
-            Windows 10/11 · 64-bit · v1.0.0. Connects to your Nexus workspace in the app window.
+            Windows 10/11 · 64-bit · v{INSTALLER_VERSION}. Connects to your Nexus workspace in the app window.
           </p>
         </div>
       </section>
