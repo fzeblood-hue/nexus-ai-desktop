@@ -93,29 +93,53 @@ $me = [NxFocus]::GetCurrentThreadId()
 [void][NxFocus]::AttachThreadInput($me, $fgThread, $false)
 `.trim();
 
-/** Focus an existing Explorer window for `target`, or open one and focus it. */
+/** Focus an existing Explorer window for `target`, or open one and focus it.
+ * Resolves only when the helper confirms a real Explorer window exists for
+ * the exact folder (exit 0); rejects with the real reason otherwise. */
 function openFolderWindows(target: string): Promise<void> {
   return new Promise((resolve, reject) => {
     if (process.platform !== "win32") {
       launch(process.platform === "darwin" ? "open" : "xdg-open", [target]).then(resolve, reject);
       return;
     }
+    let done = false;
+    const finish = (err?: Error) => {
+      if (done) return;
+      done = true;
+      if (err) reject(err);
+      else resolve();
+    };
     try {
       const child = spawn(
-        "powershell",
+        "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", FOCUS_FOLDER_SCRIPT],
         {
-          detached: true,
-          stdio: "ignore",
+          stdio: ["ignore", "ignore", "pipe"],
           windowsHide: true,
           env: { ...process.env, NEXUS_OPEN_TARGET: path.resolve(target) }
         }
       );
-      child.on("error", reject);
-      child.unref();
-      setTimeout(resolve, 300);
+      let stderr = "";
+      child.stderr?.on("data", (d) => {
+        if (stderr.length < 2000) stderr += String(d);
+      });
+      child.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+      child.on("exit", (code) => {
+        if (code === 0) finish();
+        else {
+          const detail = stderr.trim().slice(0, 300);
+          finish(
+            new Error(
+              code === 2
+                ? `Windows File Explorer did not show a window for ${path.resolve(target)} (no Explorer window appeared).`
+                : `Could not open Windows File Explorer for ${path.resolve(target)}${detail ? `: ${detail}` : ` (exit ${code})`}`
+            )
+          );
+        }
+      });
+      setTimeout(() => finish(new Error("Timed out waiting for Windows File Explorer to open.")), 15000);
     } catch (err) {
-      reject(err);
+      finish(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }

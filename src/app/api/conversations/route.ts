@@ -11,13 +11,18 @@ export async function GET() {
 
   const { data, error } = await supabase
     .from("conversations")
-    .select("id, title, model_id, provider, pinned, created_at, updated_at")
+    .select("id, title, model_id, provider, pinned, archived, project_id, created_at, updated_at")
     .eq("user_id", user.id)
     .order("updated_at", { ascending: false })
     .limit(200);
 
   if (error) return NextResponse.json({ error: "Failed to load conversations" }, { status: 500 });
-  return NextResponse.json({ conversations: data });
+  // Normalize old rows created before chats could be filed into projects.
+  const conversations = (data ?? []).map((c) => {
+    const row = c as { project_id?: string | null; archived?: boolean };
+    return { ...c, project_id: row.project_id ?? null, archived: row.archived === true };
+  });
+  return NextResponse.json({ conversations });
 }
 
 export async function POST(request: NextRequest) {
@@ -38,7 +43,7 @@ export async function POST(request: NextRequest) {
 
   const { data, error } = await supabase
     .from("conversations")
-    .insert({ user_id: user.id, title, model_id: model, provider })
+    .insert({ user_id: user.id, title, model_id: model, provider, project_id: null })
     .select("*")
     .single();
 

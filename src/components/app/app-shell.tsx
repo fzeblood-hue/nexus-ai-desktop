@@ -4,27 +4,31 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  FolderKanban,
   LayoutDashboard,
-  MessageSquarePlus,
-  Scale,
-  Settings,
   LogOut,
   Menu,
-  X,
   MessageSquare,
-  Trash2,
-  Server,
+  MessageSquarePlus,
   Monitor,
-  FolderKanban,
-  Search,
-  Pin,
-  PinOff,
-  Library,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
+  Pin,
+  PinOff,
+  Scale,
+  Search,
+  Server,
+  Settings,
   SquarePen,
-  ChevronDown,
-  ChevronRight
+  Trash2,
+  X
 } from "lucide-react";
 import { NexusLogo } from "@/components/ui/logo";
 import { ChatView } from "@/components/chat/chat-view";
@@ -32,16 +36,15 @@ import { createClient } from "@/lib/supabase/client";
 import { cn, formatRelative } from "@/lib/utils";
 import { saveUiPrefs, uiPrefsTouched, type UiPrefs } from "@/lib/ui-prefs";
 import { applyTheme, notifyConversationsChanged, themeTouchedThisSession } from "@/lib/client-api";
+import { refreshLocalBackup, reconcileBackup } from "@/lib/backup-client";
 import { useAppActivity } from "@/lib/use-app-activity";
 import { Spinner } from "@/components/ui/spinner";
 import type { ConversationRow } from "@/lib/types";
 
 const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/models", label: "Library", icon: Library },
-  { href: "/projects", label: "Projects", icon: FolderKanban },
-  { href: "/compare", label: "Compare", icon: Scale },
-  { href: "/settings", label: "Settings", icon: Settings }
+  { href: "/models", label: "Models", icon: Cpu },
+  { href: "/compare", label: "Compare", icon: Scale }
 ];
 
 interface ProjectRow {
@@ -69,7 +72,12 @@ export function AppShell({
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [showAllProjects, setShowAllProjects] = useState(false);
-  const [showAllRecents, setShowAllRecents] = useState(false);
+  const [movingId, setMovingId] = useState<string | null>(null);
+  const [renameId, setRenameId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [showArchived, setShowArchived] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [backupReady, setBackupReady] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [desktopReady, setDesktopReady] = useState(false);
   const [undoDelete, setUndoDelete] = useState<{ convo: ConversationRow } | null>(null);
@@ -120,6 +128,20 @@ export function AppShell({
 
   useEffect(() => {
     setDesktopReady(Boolean(window.nexusDesktop?.isDesktop));
+    try {
+      if (localStorage.getItem("nexus-sidebar-collapsed") === "1") setCollapsed(true);
+    } catch {
+      // storage unavailable
+    }
+  }, []);
+
+  const setSidebarCollapsed = useCallback((next: boolean) => {
+    setCollapsed(next);
+    try {
+      localStorage.setItem("nexus-sidebar-collapsed", next ? "1" : "0");
+    } catch {
+      // storage unavailable
+    }
   }, []);
 
   const loadConversations = useCallback(async () => {
@@ -148,6 +170,76 @@ export function AppShell({
     void loadConversations();
     void loadProjects();
   }, [loadConversations, loadProjects, pathname]);
+
+  // Durable backup: the free hosted server wipes its disk on deploys/restarts.
+  // Before the app renders, compare the live server with the copy on this PC and
+  // restore avatars / chats / projects into an empty server automatically.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const result = await reconcileBackup(user.email);
+        if (cancelled) return;
+        if (result.restored) {
+          await Promise.all([loadConversations(), loadProjects()]);
+          notifyConversationsChanged();
+          window.dispatchEvent(new Event("nexus:projects"));
+          router.refresh();
+        }
+      } catch {
+        // network hiccup — backup still exists locally for the next load
+      } finally {
+        if (!cancelled) setBackupReady(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep the on-disk backup fresh after chats, profile edits, project changes.
+  useEffect(() => {
+    if (!backupReady) return;
+    let timer: number | null = null;
+    const sync = () => {
+      if (document.visibilityState === "hidden") return;
+      void refreshLocalBackup(user.email);
+    };
+    const schedule = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        sync();
+      }, 600);
+    };
+    const onConversations = () => {
+      void loadConversations();
+      schedule();
+    };
+    const onProjects = () => {
+      void loadProjects();
+      schedule();
+    };
+    const onProfile = () => {
+      router.refresh();
+      schedule();
+    };
+    const onFocus = () => schedule();
+    window.addEventListener("nexus:conversations", onConversations);
+    window.addEventListener("nexus:projects", onProjects);
+    window.addEventListener("nexus:profile-changed", onProfile);
+    window.addEventListener("focus", onFocus);
+    const interval = window.setInterval(sync, 30000);
+    return () => {
+      window.removeEventListener("nexus:conversations", onConversations);
+      window.removeEventListener("nexus:projects", onProjects);
+      window.removeEventListener("nexus:profile-changed", onProfile);
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(interval);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [backupReady, loadConversations, loadProjects, router, user.email]);
 
   // Hydrate the account's appearance settings: theme (dark/light/system) + Obliterated
   // UI prefs (button finish, dock, accent, font, sounds).
@@ -196,30 +288,37 @@ export function AppShell({
   }, []);
 
   useEffect(() => {
-    const handler = () => void loadConversations();
-    window.addEventListener("nexus:conversations", handler);
-    return () => window.removeEventListener("nexus:conversations", handler);
-  }, [loadConversations]);
-
-  useEffect(() => {
     setOpen(false);
+    setMovingId(null);
+    setRenameId(null);
+    setProfileMenuOpen(false);
   }, [pathname]);
 
-  // Close the mobile drawer / search with Escape
+  // Global shortcuts: Ctrl/⌘+K search · Ctrl/⌘+Shift+O new chat · Ctrl/⌘+, settings
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
       if (e.key === "Escape") {
         setOpen(false);
         setSearchOpen(false);
+        setProfileMenuOpen(false);
+        setMovingId(null);
+        setRenameId(null);
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchOpen(true);
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        router.push("/chat");
+      } else if (mod && e.key === ",") {
+        e.preventDefault();
+        router.push("/settings");
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [router]);
 
   const signOut = async () => {
     setSigningOut(true);
@@ -327,67 +426,302 @@ export function AppShell({
     return conversations.filter((c) => c.title.toLowerCase().includes(q));
   }, [conversations, query]);
 
+  const projectConversations = useCallback(
+    (project: ProjectRow): ConversationRow[] => {
+      const q = query.trim().toLowerCase();
+      const nameMatches = q.length > 0 && project.name.toLowerCase().includes(q);
+      return conversations.filter((c) => {
+        const belongs = c.project_id === project.id || c.id === project.conversation_id;
+        if (!belongs || c.archived) return false;
+        if (!q || nameMatches) return true;
+        return c.title.toLowerCase().includes(q);
+      });
+    },
+    [conversations, query]
+  );
+
+  // Chats filed inside any existing project are shown under that project, not
+  // duplicated in the plain chat history below.
+  const assignedIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const p of projects) {
+      for (const c of conversations) {
+        if (c.project_id === p.id || c.id === p.conversation_id) ids.add(c.id);
+      }
+    }
+    return ids;
+  }, [projects, conversations]);
+
   const pinned = useMemo(
-    () => filteredConversations.filter((c) => c.pinned),
+    () => filteredConversations.filter((c) => c.pinned && !c.archived),
     [filteredConversations]
   );
   const recents = useMemo(
-    () => filteredConversations.filter((c) => !c.pinned),
+    () =>
+      filteredConversations.filter(
+        (c) => !c.pinned && !c.archived && !assignedIds.has(c.id)
+      ),
+    [filteredConversations, assignedIds]
+  );
+  const archived = useMemo(
+    () => filteredConversations.filter((c) => c.archived === true),
     [filteredConversations]
   );
+
+  const renameConversation = async (id: string, title: string) => {
+    const next = title.trim().slice(0, 120);
+    setRenameId(null);
+    if (!next) return;
+    const previous = conversations;
+    setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, title: next } : c)));
+    try {
+      const res = await fetch(`/api/conversations/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: next })
+      });
+      if (!res.ok) throw new Error("rename failed");
+    } catch {
+      setConversations(previous);
+    }
+  };
+
+  const setArchived = async (convo: ConversationRow, next: boolean) => {
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convo.id ? { ...c, archived: next } : c))
+    );
+    try {
+      const res = await fetch(`/api/conversations/${convo.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: next })
+      });
+      if (!res.ok) throw new Error("archive failed");
+      if (next && pathname === `/chat/${convo.id}`) router.push("/chat");
+    } catch {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === convo.id ? { ...c, archived: !next } : c))
+      );
+    }
+  };
 
   const filteredProjects = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return projects;
-    return projects.filter((p) => p.name.toLowerCase().includes(q));
-  }, [projects, query]);
+    return projects.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        conversations.some(
+          (c) => (c.project_id === p.id || c.id === p.conversation_id) && c.title.toLowerCase().includes(q)
+        )
+    );
+  }, [projects, conversations, query]);
 
   const visibleProjects = showAllProjects ? filteredProjects : filteredProjects.slice(0, 3);
-  const visibleRecents = showAllRecents ? recents : recents.slice(0, 12);
 
-  const renderConversation = (c: ConversationRow, index: number) => (
-    <li
-      key={c.id}
-      className="list-enter group relative"
-      style={{ animationDelay: `${Math.min(index, 10) * 28}ms` }}
-    >
-      <Link
-        href={`/chat/${c.id}`}
-        className={cn(
-          "flex items-start gap-2 rounded-xl px-2.5 py-2 pr-14 text-[13px] transition-all duration-200",
-          pathname === `/chat/${c.id}`
-            ? "bg-violet-600/15 text-violet-100"
-            : "text-muted hover:bg-ink-800/70 hover:text-fg"
-        )}
-      >
-        <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-70" />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate">{c.title}</span>
-          <span className="block text-[11px] text-muted/55">{formatRelative(c.updated_at)}</span>
-        </span>
-      </Link>
-      <div className="absolute right-1.5 top-1.5 flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
-        <button
-          type="button"
-          onClick={() => void togglePin(c)}
-          className="rounded-md p-1 text-muted/60 transition hover:bg-ink-700 hover:text-violet-300"
-          aria-label={c.pinned ? `Unpin ${c.title}` : `Pin ${c.title}`}
-          title={c.pinned ? "Unpin" : "Pin to top"}
-        >
-          {c.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
-        </button>
-        <button
-          type="button"
-          onClick={() => void deleteConversation(c.id)}
-          className="rounded-md p-1 text-muted/60 transition hover:bg-red-500/15 hover:text-red-300"
-          aria-label={`Delete ${c.title}`}
-          title="Delete chat"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    </li>
+  const currentProjectFor = useCallback(
+    (c: ConversationRow): string | null =>
+      c.project_id ?? projects.find((p) => p.conversation_id === c.id)?.id ?? null,
+    [projects]
   );
+
+  const assignConversation = async (convoId: string, projectId: string | null) => {
+    const previous = conversations;
+    setMovingId(null);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convoId ? { ...c, project_id: projectId } : c))
+    );
+    try {
+      const res = await fetch(`/api/conversations/${convoId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: projectId })
+      });
+      if (!res.ok) throw new Error("move failed");
+      notifyConversationsChanged();
+    } catch {
+      setConversations(previous);
+    }
+  };
+
+  const renderConversation = (c: ConversationRow, index: number, nested = false) => {
+    const currentProject = currentProjectFor(c);
+    return (
+      <li
+        key={c.id}
+        className={cn("list-enter group relative", nested && "ml-3")}
+        style={{ animationDelay: `${Math.min(index, 10) * 28}ms` }}
+      >
+        {renameId === c.id ? (
+          <div className="flex items-center rounded-xl bg-ink-800/70 px-2.5 py-1.5">
+            <input
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => void renameConversation(c.id, renameDraft)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void renameConversation(c.id, renameDraft);
+                } else if (e.key === "Escape") {
+                  setRenameId(null);
+                }
+              }}
+              maxLength={120}
+              aria-label="Rename conversation"
+              className="w-full rounded-lg border border-violet-500/50 bg-ink-950/70 px-2 py-1 text-[12.5px] text-fg outline-none"
+            />
+          </div>
+        ) : (
+          <Link
+            href={`/chat/${c.id}`}
+            className={cn(
+              "flex items-start gap-2 rounded-xl px-2.5 py-2 pr-[104px] text-[13px] transition-all duration-200",
+              nested && "py-1.5 pr-[92px] text-[12px]",
+              pathname === `/chat/${c.id}`
+                ? "bg-violet-600/15 text-violet-100"
+                : "text-muted hover:bg-ink-800/70 hover:text-fg"
+            )}
+          >
+            <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-70" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{c.title}</span>
+              <span className="block text-[11px] text-muted/55">{formatRelative(c.updated_at)}</span>
+            </span>
+          </Link>
+        )}
+        <div
+          className={cn(
+            "absolute right-1.5 top-1.5 flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100",
+            (movingId === c.id || renameId === c.id) && "opacity-100"
+          )}
+        >
+          {!c.archived && (
+            <button
+              type="button"
+              onClick={() => setMovingId((v) => (v === c.id ? null : c.id))}
+              className="rounded-md p-1 text-muted/60 transition hover:bg-ink-700 hover:text-violet-300"
+              aria-label={`Put ${c.title} in a project`}
+              title={currentProject ? "Move to another project" : "Put in project"}
+            >
+              <FolderKanban className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setRenameDraft(c.title);
+              setRenameId(c.id);
+            }}
+            className="rounded-md p-1 text-muted/60 transition hover:bg-ink-700 hover:text-fg"
+            aria-label={`Rename ${c.title}`}
+            title="Rename"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+          </button>
+          {c.archived ? (
+            <button
+              type="button"
+              onClick={() => void setArchived(c, false)}
+              className="rounded-md p-1 text-muted/60 transition hover:bg-ink-700 hover:text-emerald-300"
+              aria-label={`Restore ${c.title}`}
+              title="Restore from archive"
+            >
+              <ArchiveRestore className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => void togglePin(c)}
+                className="rounded-md p-1 text-muted/60 transition hover:bg-ink-700 hover:text-violet-300"
+                aria-label={c.pinned ? `Unpin ${c.title}` : `Pin ${c.title}`}
+                title={c.pinned ? "Unpin" : "Pin to top"}
+              >
+                {c.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void setArchived(c, true)}
+                className="rounded-md p-1 text-muted/60 transition hover:bg-ink-700 hover:text-fg"
+                aria-label={`Archive ${c.title}`}
+                title="Archive chat"
+              >
+                <Archive className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => void deleteConversation(c.id)}
+            className="rounded-md p-1 text-muted/60 transition hover:bg-red-500/15 hover:text-red-300"
+            aria-label={`Delete ${c.title}`}
+            title="Delete chat"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+        {movingId === c.id && (
+          <>
+            <button
+              type="button"
+              className="fixed inset-0 z-30 cursor-default"
+              aria-label="Close project menu"
+              onClick={() => setMovingId(null)}
+            />
+            <div className="absolute right-1.5 top-8 z-40 w-48 rounded-xl border border-ink-700 bg-ink-900 p-1 shadow-2xl">
+              <p className="px-2 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">
+                Put chat in project
+              </p>
+              <div className="max-h-52 overflow-y-auto">
+                {projects.length === 0 && (
+                  <Link
+                    href="/projects"
+                    onClick={() => setMovingId(null)}
+                    className="block rounded-lg px-2 py-1.5 text-[12px] text-violet-300 hover:bg-ink-800"
+                  >
+                    Create a project first
+                  </Link>
+                )}
+                {projects.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => void assignConversation(c.id, p.id)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-muted transition hover:bg-ink-800 hover:text-fg"
+                  >
+                    <FolderKanban className="h-3.5 w-3.5 shrink-0 text-violet-400/80" />
+                    <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                    {currentProject === p.id && <Check className="h-3 w-3 shrink-0 text-violet-300" />}
+                  </button>
+                ))}
+              </div>
+              {currentProject && (
+                <button
+                  type="button"
+                  onClick={() => void assignConversation(c.id, null)}
+                  className="mt-1 flex w-full items-center gap-2 rounded-lg border-t border-ink-700/70 px-2 py-1.5 text-left text-[12px] text-muted transition hover:bg-red-500/10 hover:text-red-300"
+                >
+                  <X className="h-3.5 w-3.5" /> Remove from project
+                </button>
+              )}
+            </div>
+          </>
+        )}
+      </li>
+    );
+  };
+
+  if (!backupReady) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-black">
+        <div className="flex flex-col items-center gap-3 text-muted">
+          <Spinner className="h-5 w-5" />
+          <p className="text-xs">Loading your workspace…</p>
+        </div>
+      </div>
+    );
+  }
 
   const sidebar = (
     <div className="flex h-full w-[280px] flex-col border-r border-ink-700/50 bg-black">
@@ -411,9 +745,17 @@ export function AppShell({
           >
             <Search className="h-4 w-4" />
           </button>
+          <Link
+            href="/settings"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted transition hover:bg-ink-800/70 hover:text-fg"
+            aria-label="Settings"
+            title="Settings (Ctrl+,)"
+          >
+            <Settings className="h-4 w-4" />
+          </Link>
           <button
             type="button"
-            onClick={() => setCollapsed(true)}
+            onClick={() => setSidebarCollapsed(true)}
             className="hidden h-8 w-8 items-center justify-center rounded-lg text-muted transition hover:bg-ink-800/70 hover:text-fg lg:inline-flex"
             aria-label="Collapse sidebar"
             title="Collapse sidebar"
@@ -464,14 +806,17 @@ export function AppShell({
         >
           <SquarePen className="h-4 w-4 text-violet-300 transition group-hover:rotate-[-8deg]" />
           New chat
-          <span className="ml-auto inline-flex items-center gap-1 rounded-md border border-ink-700/80 px-1.5 py-0.5 text-[10px] text-muted/70">
-            <span className="hidden sm:inline">Ctrl K search</span>
-          </span>
+          <kbd className="ml-auto rounded-md border border-ink-700/80 px-1.5 py-0.5 font-sans text-[10px] font-normal text-muted/60">
+            Ctrl ⇧ O
+          </kbd>
         </Link>
       </div>
 
-      {/* Primary nav */}
-      <nav className="mt-2 px-3">
+      {/* Workspace nav */}
+      <nav className="mt-3 px-3">
+        <p className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">
+          Workspace
+        </p>
         <ul className="space-y-0.5">
           {NAV.map((item) => (
             <li key={item.href}>
@@ -506,7 +851,7 @@ export function AppShell({
             <p className="flex items-center gap-1.5 px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">
               <Pin className="h-3 w-3" /> Pinned
             </p>
-            <ul className="space-y-0.5">{pinned.map(renderConversation)}</ul>
+            <ul className="space-y-0.5">{pinned.map((c, i) => renderConversation(c, i))}</ul>
           </section>
         )}
 
@@ -530,9 +875,7 @@ export function AppShell({
           ) : (
             <ul className="space-y-0.5">
               {visibleProjects.map((p) => {
-                const convo = p.conversation_id
-                  ? conversations.find((c) => c.id === p.conversation_id)
-                  : undefined;
+                const chats = projectConversations(p);
                 return (
                   <li key={p.id} className="group/project">
                     <Link
@@ -547,14 +890,10 @@ export function AppShell({
                         </span>
                       )}
                     </Link>
-                    {convo && (
-                      <Link
-                        href={`/chat/${convo.id}`}
-                        className="ml-5 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] text-muted/70 transition hover:bg-ink-800/60 hover:text-fg"
-                      >
-                        <MessageSquare className="h-3 w-3 shrink-0" />
-                        <span className="min-w-0 flex-1 truncate">{convo.title}</span>
-                      </Link>
+                    {chats.length > 0 && (
+                      <ul className="space-y-0.5 border-l border-ink-700/50 ml-4 pl-0.5">
+                        {chats.map((c, i) => renderConversation(c, i, true))}
+                      </ul>
                     )}
                   </li>
                 );
@@ -574,47 +913,131 @@ export function AppShell({
         </section>
 
         <section>
-          <p className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">
-            Recents
+          <p className="flex items-center justify-between px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">
+            <span>Recent chats</span>
+            {conversations.length > 0 && (
+              <span className="font-medium normal-case tracking-normal text-muted/45">
+                {conversations.length} chat{conversations.length === 1 ? "" : "s"}
+              </span>
+            )}
           </p>
           {conversations.length === 0 ? (
             <p className="px-2 py-2 text-xs text-muted/60">No conversations yet.</p>
           ) : recents.length === 0 && pinned.length === 0 ? (
-            <p className="px-2 py-2 text-xs text-muted/60">No matches for “{query}”.</p>
+            filteredProjects.length === 0 && archived.length === 0 ? (
+              <p className="px-2 py-2 text-xs text-muted/60">No matches for “{query}”.</p>
+            ) : archived.length > 0 && recents.length === 0 && pinned.length === 0 ? (
+              <p className="px-2 py-2 text-xs text-muted/60">
+                No active chats{query.trim() ? ` for “${query.trim()}”` : ""}. Check Archived below.
+              </p>
+            ) : (
+              <p className="px-2 py-2 text-xs text-muted/60">
+                {query.trim() ? "All matching chats are inside projects above." : "All chats are filed inside projects above."}
+              </p>
+            )
           ) : (
             <ul className="space-y-0.5">
-              {visibleRecents.map((c, i) => renderConversation(c, i))}
-              {recents.length > 12 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllRecents((v) => !v)}
-                  className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-muted/70 transition hover:bg-ink-800/60 hover:text-fg"
-                >
-                  {showAllRecents ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                  {showAllRecents ? "Show less" : `Show ${recents.length - 12} more`}
-                </button>
-              )}
+              {recents.map((c, i) => renderConversation(c, i))}
             </ul>
           )}
         </section>
+
+        {archived.length > 0 && (
+          <section className="mt-4">
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className="flex w-full items-center justify-between rounded-lg px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60 transition hover:text-fg"
+              aria-expanded={showArchived}
+            >
+              <span className="flex items-center gap-1.5">
+                {showArchived ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                Archived
+              </span>
+              <span className="font-medium normal-case tracking-normal text-muted/45">{archived.length}</span>
+            </button>
+            {showArchived && (
+              <ul className="space-y-0.5">
+                {archived.map((c, i) => renderConversation(c, i))}
+              </ul>
+            )}
+          </section>
+        )}
       </div>
 
       {/* Footer profile */}
-      <div className="border-t border-ink-700/50 p-3">
-        {desktopReady && (
-          <button
-            type="button"
-            onClick={() => void window.nexusDesktop?.openSetup?.()}
-            className="mb-2 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-[12px] text-muted transition hover:bg-ink-800/70 hover:text-fg"
-            title="Change the Nexus server this app connects to"
-          >
-            <Server className="h-3.5 w-3.5" /> Server settings
-            <span className="ml-auto inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-              <Monitor className="h-3 w-3" /> Desktop
-            </span>
-          </button>
+      <div className="relative border-t border-ink-700/50 p-3">
+        {profileMenuOpen && (
+          <>
+            <button
+              type="button"
+              className="fixed inset-0 z-30 cursor-default"
+              aria-label="Close profile menu"
+              onClick={() => setProfileMenuOpen(false)}
+            />
+            <div className="origin-pop absolute inset-x-3 bottom-full z-40 mb-2 rounded-2xl border border-ink-700 bg-ink-900 p-1.5 shadow-2xl" role="menu">
+              <div className="border-b border-ink-700/60 px-2.5 pb-2 pt-1.5">
+                <p className="truncate text-[12.5px] font-semibold text-fg">{user.name || "Account"}</p>
+                <p className="truncate text-[11px] text-muted/70">{user.email}</p>
+              </div>
+              <Link
+                href="/settings"
+                onClick={() => setProfileMenuOpen(false)}
+                className="mt-1 flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-muted transition hover:bg-ink-800 hover:text-fg"
+                role="menuitem"
+              >
+                <Settings className="h-3.5 w-3.5" /> Settings
+                <kbd className="ml-auto rounded border border-ink-700/70 px-1 text-[10px] text-muted/50">Ctrl ,</kbd>
+              </Link>
+              <Link
+                href="/settings/appearance"
+                onClick={() => setProfileMenuOpen(false)}
+                className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-muted transition hover:bg-ink-800 hover:text-fg"
+                role="menuitem"
+              >
+                <Pencil className="h-3.5 w-3.5" /> Appearance
+              </Link>
+              <Link
+                href="/settings/shortcuts"
+                onClick={() => setProfileMenuOpen(false)}
+                className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-muted transition hover:bg-ink-800 hover:text-fg"
+                role="menuitem"
+              >
+                <SquarePen className="h-3.5 w-3.5" /> Keyboard shortcuts
+              </Link>
+              {desktopReady && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    void window.nexusDesktop?.openSetup?.();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-muted transition hover:bg-ink-800 hover:text-fg"
+                  role="menuitem"
+                >
+                  <Server className="h-3.5 w-3.5" /> Server settings
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                disabled={signingOut}
+                className="mt-1 flex w-full items-center gap-2 rounded-lg border-t border-ink-700/60 px-2.5 py-2 text-left text-xs text-muted transition hover:bg-red-500/10 hover:text-red-300 disabled:opacity-50"
+                role="menuitem"
+              >
+                <LogOut className="h-3.5 w-3.5" /> {signingOut ? "Signing out…" : "Sign out"}
+              </button>
+            </div>
+          </>
         )}
-        <div className="flex items-center gap-2.5 rounded-xl px-2 py-2 transition hover:bg-ink-800/50">
+        <button
+          type="button"
+          onClick={() => setProfileMenuOpen((v) => !v)}
+          className="flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition hover:bg-ink-800/50"
+          aria-haspopup="menu"
+          aria-expanded={profileMenuOpen}
+          title="Account menu"
+        >
           {user.avatarUrl ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
@@ -631,18 +1054,10 @@ export function AppShell({
           )}
           <div className="min-w-0 flex-1">
             <p className="truncate text-[12.5px] font-medium">{user.name || "Account"}</p>
+            <p className="truncate text-[11px] text-muted/60">{user.email}</p>
           </div>
-          <button
-            type="button"
-            onClick={() => void signOut()}
-            disabled={signingOut}
-            className="rounded-lg p-2 text-muted transition hover:bg-ink-800 hover:text-fg disabled:opacity-50"
-            aria-label="Sign out"
-            title="Sign out"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-          </button>
-        </div>
+          <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-muted/60 transition", profileMenuOpen && "rotate-180")} />
+        </button>
       </div>
     </div>
   );
@@ -651,7 +1066,7 @@ export function AppShell({
     <div className="hidden h-full w-[56px] flex-col items-center gap-2 border-r border-ink-700/50 bg-black py-4 lg:flex">
       <button
         type="button"
-        onClick={() => setCollapsed(false)}
+        onClick={() => setSidebarCollapsed(false)}
         className="flex h-9 w-9 items-center justify-center rounded-xl text-muted transition hover:bg-ink-800 hover:text-fg"
         aria-label="Expand sidebar"
         title="Expand sidebar"

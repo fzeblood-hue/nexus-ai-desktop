@@ -18,8 +18,28 @@ function createThinkSplitter() {
   let state: "none" | "in" = "none";
   let buf = "";
 
-  const OPEN = " thinking";
-  const CLOSE = "</think>";
+  // Reasoning wrappers emitted in content by various open models.
+  const PAIRS: Array<{ open: string; close: string }> = [
+    { open: "<think>", close: "</think>" },
+    { open: "<thinking>", close: "</thinking>" },
+    { open: "<analysis>", close: "</analysis>" },
+    { open: "<|channel|>analysis<|message|>", close: "<|end|>" }
+  ];
+  let activeClose = "</think>";
+
+  const findOpen = (s: string): { idx: number; open: string; close: string } => {
+    let best: { idx: number; open: string; close: string } | null = null;
+    for (const p of PAIRS) {
+      const idx = s.indexOf(p.open);
+      if (idx >= 0 && (!best || idx < best.idx)) best = { idx, open: p.open, close: p.close };
+    }
+    return best || { idx: -1, open: "", close: "" };
+  };
+  const partialAny = (s: string): number => {
+    let keep = 0;
+    for (const p of PAIRS) keep = Math.max(keep, partialSuffix(s, p.open));
+    return keep;
+  };
 
   const partialSuffix = (s: string, tag: string): number => {
     for (let n = Math.min(tag.length - 1, s.length); n > 0; n--) {
@@ -32,24 +52,37 @@ function createThinkSplitter() {
     buf += text;
     for (;;) {
       if (state === "none") {
-        const openIdx = buf.indexOf(OPEN);
-        if (openIdx === -1) {
-          const keep = partialSuffix(buf, OPEN);
+        const found = findOpen(buf);
+        if (found.idx === -1) {
+          const keep = partialAny(buf);
           const out = buf.slice(0, buf.length - keep);
           buf = buf.slice(buf.length - keep);
           if (out) queue.push({ type: "text", text: out });
           return;
         }
-        const before = buf.slice(0, openIdx);
+        const before = buf.slice(0, found.idx);
         if (before) queue.push({ type: "text", text: before });
-        buf = buf.slice(openIdx + OPEN.length);
+        buf = buf.slice(found.idx + found.open.length);
+        activeClose = found.close;
         state = "in";
         // Drop a single leading newline right after the opening tag.
         if (buf.startsWith("\n")) buf = buf.slice(1);
       } else {
-        const closeIdx = buf.indexOf(CLOSE);
+        let closeIdx = buf.indexOf(activeClose);
+        // Harmony-style analysis channel ends with a final-channel marker.
+        if (closeIdx === -1 && activeClose === "<|end|>") {
+          const finalIdx = buf.indexOf("<|channel|>final");
+          if (finalIdx >= 0) {
+            const thought = buf.slice(0, finalIdx);
+            if (thought) queue.push({ type: "reasoning", text: thought });
+            const afterMarker = buf.indexOf("<|message|>", finalIdx);
+            buf = afterMarker >= 0 ? buf.slice(afterMarker + "<|message|>".length) : "";
+            state = "none";
+            return;
+          }
+        }
         if (closeIdx === -1) {
-          const keep = partialSuffix(buf, CLOSE);
+          const keep = partialSuffix(buf, activeClose);
           const out = buf.slice(0, buf.length - keep);
           buf = buf.slice(buf.length - keep);
           if (out) queue.push({ type: "reasoning", text: out });
@@ -57,7 +90,7 @@ function createThinkSplitter() {
         }
         const thought = buf.slice(0, closeIdx);
         if (thought) queue.push({ type: "reasoning", text: thought });
-        buf = buf.slice(closeIdx + CLOSE.length);
+        buf = buf.slice(closeIdx + activeClose.length);
         state = "none";
         if (buf.startsWith("\n")) buf = buf.slice(1);
       }
@@ -106,7 +139,11 @@ export async function* streamOpenAI(
         role: m.role,
         content: [
           { type: "text", text: m.content },
-          ...m.images.map((url) => ({ type: "image_url" as const, image_url: { url } }))
+          ...m.images.map((url) => ({
+            type: "image_url" as const,
+            // High detail keeps small UI / terminal text legible to vision models.
+            image_url: { url, detail: "high" as const }
+          }))
         ]
       };
     }

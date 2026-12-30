@@ -24,6 +24,10 @@ export interface ConversationRow {
   model_id: string;
   provider: string;
   pinned: boolean;
+  /** Archived chats stay saved but collapse into the Archived section. */
+  archived?: boolean;
+  /** Project this chat belongs to, or null when it lives only in history. */
+  project_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -54,6 +58,8 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  /** ISO timestamp when the message was created (shown beside the bubble). */
+  createdAt?: string;
   model_id?: string | null;
   provider?: string | null;
   images?: string[];
@@ -94,6 +100,8 @@ export interface PreferencesRow {
   default_model_id: string | null;
   default_provider: string | null;
   theme: "dark" | "light" | "system";
+  /** Default reasoning effort for new chats: low | medium | high. */
+  default_thinking?: "low" | "medium" | "high" | null;
   email_notifications: boolean;
   product_updates: boolean;
 }

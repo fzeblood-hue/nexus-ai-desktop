@@ -75,6 +75,20 @@ export const RELAY_ENDPOINTS: RelayEndpoint[] = [
  */
 export const VISION_ENDPOINTS: RelayEndpoint[] = [
   {
+    // Verified keyless + image-capable: responds fast and reads screen text.
+    name: "Kilo Vision · Particle",
+    baseUrl: "https://ai-gateway.kilo.ai/api/v1",
+    chatPath: "/chat/completions",
+    model: "particle-ai/particle-1:free"
+  },
+  {
+    name: "Kilo Vision · OpenRouter Free",
+    baseUrl: "https://ai-gateway.kilo.ai/api/v1",
+    chatPath: "/chat/completions",
+    model: "openrouter/free"
+  },
+  {
+    // Upstream Nvidia safety screener intermittently returns 503; keep as backup.
     name: "Kilo Vision · Nemotron VL",
     baseUrl: "https://ai-gateway.kilo.ai/api/v1",
     chatPath: "/chat/completions",
@@ -85,18 +99,6 @@ export const VISION_ENDPOINTS: RelayEndpoint[] = [
     baseUrl: "https://ai-gateway.kilo.ai/api/v1",
     chatPath: "/chat/completions",
     model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
-  },
-  {
-    name: "Kilo Vision · OpenRouter Free",
-    baseUrl: "https://ai-gateway.kilo.ai/api/v1",
-    chatPath: "/chat/completions",
-    model: "openrouter/free"
-  },
-  {
-    name: "Kilo Vision · Particle",
-    baseUrl: "https://ai-gateway.kilo.ai/api/v1",
-    chatPath: "/chat/completions",
-    model: "particle-ai/particle-1:free"
   }
 ];
 

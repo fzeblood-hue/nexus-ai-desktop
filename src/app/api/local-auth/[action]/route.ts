@@ -103,7 +103,10 @@ export async function GET(request: NextRequest, { params }: Params) {
     res.cookies.set(GOOGLE_STATE_COOKIE, stateCookie, {
       httpOnly: true,
       sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
+      // Follow the real protocol, not NODE_ENV: `next start` on http://localhost
+      // would otherwise set a Secure cookie the browser drops, and every
+      // Google callback would fail with "state mismatch".
+      secure: requestIsHttps(request),
       path: "/",
       maxAge: GOOGLE_STATE_TTL_SECONDS
     });

@@ -11,16 +11,12 @@ export type AutoJbPreset = { name: string; text: string };
 export function AutoJbModal({
   open,
   onClose,
-  enabled,
-  onToggleEnabled,
   instructions,
   presets,
   onSave
 }: {
   open: boolean;
   onClose: () => void;
-  enabled: boolean;
-  onToggleEnabled: (next: boolean) => void;
   instructions: string;
   presets: AutoJbPreset[];
   onSave: (text: string, presets: AutoJbPreset[]) => void;
@@ -85,38 +81,10 @@ export function AutoJbModal({
           <div className="min-w-0 flex-1">
             <h2 className="font-display text-base font-semibold tracking-tight">Auto JB Instructions</h2>
             <p className="mt-0.5 text-xs text-muted">
-              Live workspace instructions sent with every request. When enabled, these are added after the built-in workspace layer.
+              Live workspace instructions sent with every request, added after the built-in workspace layer.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={enabled}
-              onClick={() => onToggleEnabled(!enabled)}
-              className={cn(
-                "inline-flex items-center gap-2 rounded-lg border px-2 py-1 text-[11px] font-semibold transition",
-                enabled
-                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                  : "border-ink-700 bg-ink-950/60 text-muted"
-              )}
-              title="Toggle Auto JB"
-            >
-              <span>{enabled ? "ON" : "OFF"}</span>
-              <span
-                className={cn(
-                  "relative inline-flex h-4 w-7 items-center rounded-full transition",
-                  enabled ? "bg-emerald-500" : "bg-ink-600"
-                )}
-              >
-                <span
-                  className={cn(
-                    "t-squash absolute h-3 w-3 rounded-full bg-white shadow transition-transform",
-                    enabled ? "translate-x-3.5" : "translate-x-0.5"
-                  )}
-                />
-              </span>
-            </button>
             <button
               type="button"
               onClick={onClose}

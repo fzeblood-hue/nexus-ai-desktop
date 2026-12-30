@@ -6,6 +6,7 @@ import {
   Bell,
   Database,
   Flame,
+  Keyboard,
   Monitor,
   Palette,
   Shield,
@@ -24,7 +25,8 @@ const TABS = [
   { href: "/settings/appearance", label: "Appearance", icon: Palette },
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
   { href: "/settings/obliterated", label: "Obliterated", icon: Flame },
-  { href: "/settings/data", label: "Data & privacy", icon: Database }
+  { href: "/settings/data", label: "Data & privacy", icon: Database },
+  { href: "/settings/shortcuts", label: "Shortcuts", icon: Keyboard }
 ];
 
 export default function SettingsLayout({ children }: { children: React.ReactNode }) {

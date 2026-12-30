@@ -11,13 +11,14 @@ import {
   FolderKanban,
   FolderOpen,
   FolderPlus,
+  MessageSquare,
   MessageSquarePlus,
   MonitorDown,
   Pencil,
   Trash2,
   X
 } from "lucide-react";
-import { apiFetch } from "@/lib/client-api";
+import { apiFetch, notifyConversationsChanged } from "@/lib/client-api";
 import { syncProjectToDesktop } from "@/lib/desktop";
 import { Spinner } from "@/components/ui/spinner";
 import { DesktopFeatureNotice, useIsDesktop } from "@/components/ui/desktop-only";
@@ -27,11 +28,19 @@ interface ProjectSummary {
   id: string;
   name: string;
   description?: string | null;
+  conversation_id?: string | null;
   created_at: string;
   updated_at: string;
   file_count?: number;
   dir?: string | null;
   folder?: string | null;
+}
+
+interface ChatSummary {
+  id: string;
+  title: string;
+  updated_at: string;
+  project_id?: string | null;
 }
 
 interface ProjectFile {
@@ -65,6 +74,7 @@ export default function ProjectsPage() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [renaming, setRenaming] = useState(false);
+  const [chats, setChats] = useState<ChatSummary[]>([]);
 
   const loadProjects = useCallback(async () => {
     try {
@@ -107,9 +117,43 @@ export default function ProjectsPage() {
     }
   }, []);
 
+  const loadChats = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ conversations: ChatSummary[] }>("/api/conversations");
+      setChats(res.conversations ?? []);
+    } catch {
+      // conversation list stays as-is
+    }
+  }, []);
+
   useEffect(() => {
     void loadProjects();
-  }, [loadProjects]);
+    void loadChats();
+  }, [loadProjects, loadChats]);
+
+  useEffect(() => {
+    const handler = () => void loadChats();
+    window.addEventListener("nexus:conversations", handler);
+    return () => window.removeEventListener("nexus:conversations", handler);
+  }, [loadChats]);
+
+  const moveChatToProject = async (chatId: string, projectId: string | null) => {
+    const previous = chats;
+    setChats((prev) =>
+      prev.map((c) => (c.id === chatId ? { ...c, project_id: projectId } : c))
+    );
+    try {
+      const res = await apiFetch(`/api/conversations/${chatId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ project_id: projectId })
+      });
+      void res;
+      notifyConversationsChanged();
+    } catch (e) {
+      setChats(previous);
+      setError(e instanceof Error ? e.message : "Could not move the chat");
+    }
+  };
 
   const loadProject = useCallback(async (id: string) => {
     setFilesLoading(true);
@@ -168,6 +212,7 @@ export default function ProjectsPage() {
     try {
       await apiFetch(`/api/projects/${id}`, { method: "DELETE" });
       setProjects((prev) => prev.filter((p) => p.id !== id));
+      setChats((prev) => prev.map((c) => (c.project_id === id ? { ...c, project_id: null } : c)));
       if (selectedId === id) {
         const next = projects.find((p) => p.id !== id)?.id ?? null;
         setSelectedId(next);
@@ -195,6 +240,12 @@ export default function ProjectsPage() {
 
   const activeProject = projects.find((p) => p.id === selectedId) ?? null;
   const activeFile = files.find((f) => f.path === activePath) ?? null;
+  const activeChats = activeProject
+    ? chats.filter((c) => c.project_id === activeProject.id || c.id === activeProject.conversation_id)
+    : [];
+  const addableChats = activeProject
+    ? chats.filter((c) => c.project_id !== activeProject.id && c.id !== activeProject.conversation_id)
+    : [];
 
   const copyActive = async () => {
     if (!activeFile?.content) return;
@@ -472,6 +523,69 @@ export default function ProjectsPage() {
                     Open chat
                   </Link>
                 </div>
+              </div>
+
+              <div className="mt-3 rounded-xl border border-ink-700/60 bg-ink-950/40 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+                    <MessageSquare className="h-3.5 w-3.5 text-violet-300" />
+                    Chats in this project
+                    <span className="font-normal text-muted/60">({activeChats.length})</span>
+                  </p>
+                  {addableChats.length > 0 && (
+                    <select
+                      value=""
+                      onChange={(e) => {
+                        const chatId = e.target.value;
+                        if (chatId) void moveChatToProject(chatId, activeProject.id);
+                      }}
+                      className="max-w-[230px] rounded-lg border border-ink-700 bg-ink-950/70 px-2 py-1 text-[11px] text-fg outline-none focus:border-violet-500/70"
+                      aria-label="Add a chat to this project"
+                    >
+                      <option value="">Add a chat to this project…</option>
+                      {addableChats.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                {activeChats.length === 0 ? (
+                  <p className="mt-2 text-[11px] text-muted/70">
+                    No chats in this project yet. Pick a chat above, use the folder button on any chat in the
+                    sidebar, or select this project in the chat bar.
+                  </p>
+                ) : (
+                  <ul className="mt-2 space-y-1">
+                    {activeChats.map((c) => (
+                      <li
+                        key={c.id}
+                        className="flex items-center gap-2 rounded-lg border border-ink-700/50 bg-ink-900/40 px-2.5 py-1.5 text-xs"
+                      >
+                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-violet-300/80" />
+                        <Link
+                          href={`/chat/${c.id}`}
+                          className="min-w-0 flex-1 truncate font-medium text-fg transition hover:text-violet-200"
+                        >
+                          {c.title}
+                        </Link>
+                        <span className="shrink-0 text-[10px] text-muted/55">
+                          {formatRelative(c.updated_at)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void moveChatToProject(c.id, null)}
+                          className="rounded p-0.5 text-muted/50 transition hover:bg-red-500/15 hover:text-red-300"
+                          aria-label={`Remove ${c.title} from project`}
+                          title="Remove from project"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
 
               {filesLoading ? (

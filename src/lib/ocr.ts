@@ -1,4 +1,6 @@
 import { createWorker, type Worker } from "tesseract.js";
+import fs from "node:fs";
+import path from "node:path";
 
 /**
  * Local OCR for chat image attachments. Free relay endpoints are text-only, so
@@ -20,9 +22,32 @@ function decodeDataUrl(dataUrl: string): Buffer | null {
   }
 }
 
+/** Directory that ships eng.traineddata, if present, so OCR works offline. */
+function localLangDir(): string | null {
+  const candidates = [
+    process.cwd(),
+    path.join(process.cwd(), "public"),
+    path.join(process.cwd(), ".."),
+    typeof __dirname === "string" ? __dirname : ""
+  ];
+  for (const dir of candidates) {
+    if (!dir) continue;
+    try {
+      if (fs.existsSync(path.join(dir, "eng.traineddata"))) return dir;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
+
 async function getWorker(): Promise<Worker> {
   if (!workerPromise) {
-    workerPromise = createWorker("eng").catch((err) => {
+    const langDir = localLangDir();
+    const options = langDir
+      ? { langPath: langDir, cachePath: langDir, cacheMethod: "readOnly" as const }
+      : {};
+    workerPromise = createWorker("eng", 1, options).catch((err) => {
       workerPromise = null;
       throw err;
     });

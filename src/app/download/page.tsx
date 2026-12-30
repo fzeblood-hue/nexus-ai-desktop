@@ -36,7 +36,13 @@ interface Artifact {
   kind: "installer" | "portable";
 }
 
-function listArtifacts(): Artifact[] {
+function sortArtifacts(list: Artifact[]): Artifact[] {
+  return list.sort((a, b) =>
+    a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "installer" ? -1 : 1
+  );
+}
+
+function listLocalArtifacts(): Artifact[] {
   const dir = path.join(process.cwd(), "public", "downloads");
   try {
     if (!fs.existsSync(dir)) return [];
@@ -54,11 +60,44 @@ function listArtifacts(): Artifact[] {
           platform,
           kind
         };
-      })
-      .sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "installer" ? -1 : 1));
+      });
   } catch {
     return [];
   }
+}
+
+/**
+ * Hosted builds on the public GitHub release. `public/downloads/` is ignored by
+ * git so deployed servers have no local installer — these links keep the page
+ * working on the live site. Override with NEXT_PUBLIC_DOWNLOAD_BASE for mirrors.
+ */
+const RELEASE_BASE = (
+  process.env.NEXT_PUBLIC_DOWNLOAD_BASE ||
+  "https://github.com/fzeblood-hue/nexus-ai-desktop/releases/download/v1.0.0"
+).replace(/\/+$/, "");
+
+const RELEASE_ARTIFACTS: Artifact[] = [
+  {
+    name: "Nexus-AI-Desktop-Setup-1.0.0.exe",
+    file: `${RELEASE_BASE}/Nexus-AI-Desktop-Setup-1.0.0.exe`,
+    sizeMB: "123 MB",
+    platform: "Windows",
+    kind: "installer"
+  },
+  {
+    name: "Nexus-AI-Desktop-1.0.0.exe",
+    file: `${RELEASE_BASE}/Nexus-AI-Desktop-1.0.0.exe`,
+    sizeMB: "106 MB",
+    platform: "Windows",
+    kind: "portable"
+  }
+];
+
+function listArtifacts(): Artifact[] {
+  const byName = new Map<string, Artifact>();
+  for (const a of RELEASE_ARTIFACTS) byName.set(a.name, a);
+  for (const a of listLocalArtifacts()) byName.set(a.name, a);
+  return sortArtifacts([...byName.values()]);
 }
 
 const capabilities = [
@@ -113,7 +152,11 @@ export default async function DownloadPage() {
     description:
       "Desktop client for Nexus AI with approved local computer control: files, shell commands, screen capture and clipboard.",
     url: `${SITE_URL}/download`,
-    downloadUrl: artifacts[0] ? `${SITE_URL}${artifacts[0].file}` : `${SITE_URL}/download`,
+    downloadUrl: artifacts[0]
+      ? /^https?:\/\//.test(artifacts[0].file)
+        ? artifacts[0].file
+        : `${SITE_URL}${artifacts[0].file}`
+      : `${SITE_URL}/download`,
     softwareVersion: "1.0.0",
     offers: { "@type": "Offer", price: "0", priceCurrency: "USD" }
   };

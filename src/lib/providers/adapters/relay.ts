@@ -23,6 +23,16 @@ function endpointModel(base: ModelDef, ep: RelayEndpoint): ModelDef {
 }
 
 /**
+ * A vision model that claims it cannot see/read the image has not inspected it.
+ * Treat that as a failed attempt so the next endpoint (or OCR) can answer.
+ */
+function looksLikeVisionFailure(text: string): boolean {
+  return /\b(?:i\s+)?(?:can'?t|cannot|can not|unable to|am unable to)\s+(?:see|read|view|access|inspect|process|analy[sz]e)\b[^.!?]{0,50}\b(?:image|picture|photo|screenshot|attachment|text)\b|\bno (?:readable )?text (?:is |was )?(?:found|visible|present|detected)\b|\bi (?:don'?t|do not) see (?:an? )?(?:image|picture|attachment|screenshot)\b|\bno (?:image|attachment|screenshot) (?:was |is )?(?:attached|provided|found|included)\b|\b(?:image|attachment) (?:is )?(?:missing|not (?:found|attached|visible|provided))\b/i.test(
+    text
+  );
+}
+
+/**
  * Try keyless vision endpoints with the images intact. Returns the full reply
  * text, or null if every vision endpoint failed / refused.
  */
@@ -30,11 +40,14 @@ async function attemptVision(modelDef: ModelDef, req: StreamRequest): Promise<st
   for (const ep of VISION_ENDPOINTS) {
     if (req.signal?.aborted) return null;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    // Generous enough for reasoning models on a screenshot; still bounded so a
+    // dead gateway cannot stall the whole turn before OCR fallback runs.
+    const timer = setTimeout(() => controller.abort(), 20000);
     const onAbort = () => controller.abort();
     req.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       let text = "";
+      let failed = false;
       for await (const chunk of streamOpenAI(endpointModel(modelDef, ep), {
         ...req,
         maxTokens: Math.min(req.maxTokens ?? 4096, 8192),
@@ -42,12 +55,14 @@ async function attemptVision(modelDef: ModelDef, req: StreamRequest): Promise<st
       })) {
         if (chunk.type === "text") text += chunk.text;
         else if (chunk.type === "error") {
-          text = "";
+          failed = true;
           break;
         }
       }
       const clean = text.trim();
-      if (clean && !looksLikeRefusal(clean)) return clean;
+      if (!failed && clean && !looksLikeRefusal(clean) && !looksLikeVisionFailure(clean)) {
+        return clean;
+      }
     } catch {
       // try the next vision endpoint
     } finally {
@@ -75,12 +90,12 @@ async function withOcrText(req: StreamRequest): Promise<StreamRequest> {
       notes.push(
         text
           ? `--- Text read from attached image ${i + 1} (OCR) ---\n${text}\n--- end of image ${i + 1} ---`
-          : `(Attached image ${i + 1}: no readable text was found in it.)`
+          : `(Attached image ${i + 1}: the local OCR pass found no readable text in it.)`
       );
     }
     messages.push({
       role: m.role,
-      content: `${m.content}\n\n[The user attached ${m.images.length} image(s) (screenshot/photo). A vision model was unavailable, so the text below was read from the image(s) with OCR. Answer using that text. If the image is a photo with no text, say you could only read any text in it and ask the user to describe what matters.]\n\n${notes.join("\n\n")}`
+      content: `${m.content}\n\n[The user attached ${m.images.length} image(s) (screenshot/photo). A free vision relay was unavailable, so the text below was extracted from the image(s) with local OCR. Treat this as the actual contents of the image and answer the user's question using it. Do NOT claim you cannot see the image. If an image's OCR block is empty, say that no readable text was detected in that image and answer based on any other visible context given.]\n\n${notes.join("\n\n")}`
     });
   }
   return { ...req, messages };

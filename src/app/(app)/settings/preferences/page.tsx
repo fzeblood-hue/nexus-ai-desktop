@@ -24,6 +24,7 @@ export default function PreferencesPage() {
   const [models, setModels] = useState<PublicModel[]>([]);
   const [prefs, setPrefs] = useState<PreferencesRow | null>(null);
   const [modelId, setModelId] = useState("");
+  const [thinking, setThinking] = useState<"low" | "medium" | "high">("medium");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -37,6 +38,8 @@ export default function PreferencesPage() {
         ]);
         setPrefs(p.preferences);
         setModelId(p.preferences?.default_model_id ?? "");
+        const t = p.preferences?.default_thinking;
+        setThinking(t === "low" || t === "high" ? t : "medium");
         setModels(m.models);
       } catch (e) {
         setMessage({ kind: "err", text: e instanceof Error ? e.message : "Failed to load preferences" });
@@ -65,7 +68,7 @@ export default function PreferencesPage() {
     try {
       const res = await apiFetch<{ preferences: PreferencesRow }>("/api/preferences", {
         method: "PATCH",
-        body: JSON.stringify({ default_model_id: modelId || null })
+        body: JSON.stringify({ default_model_id: modelId || null, default_thinking: thinking })
       });
       setPrefs(res.preferences);
       setMessage({ kind: "ok", text: "AI preferences saved." });
@@ -139,6 +142,20 @@ export default function PreferencesPage() {
             ))}
           </select>
           <p className="hint">{availableCount} of {models.length} models are live on this server.</p>
+        </div>
+        <div>
+          <label htmlFor="thinking" className="label">Default thinking level</label>
+          <select
+            id="thinking"
+            className="field"
+            value={thinking}
+            onChange={(e) => setThinking(e.target.value as "low" | "medium" | "high")}
+          >
+            <option value="low">Low — fastest replies</option>
+            <option value="medium">Medium — balanced</option>
+            <option value="high">High — deepest reasoning</option>
+          </select>
+          <p className="hint">Used for the thinking slider when a new chat opens. You can still change it per chat.</p>
         </div>
       </div>
 

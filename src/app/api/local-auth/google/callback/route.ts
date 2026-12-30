@@ -21,13 +21,13 @@ import { readDb, writeDb, newId, nowIso, type LocalDb } from "@/lib/local/store"
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function fail(origin: string, message: string, desktop = false) {
+function fail(origin: string, message: string, desktop = false, secure = origin.startsWith("https://")) {
   const url = new URL("/login", origin);
   url.searchParams.set("error", message);
   if (desktop) url.searchParams.set("desktop", "1");
   const res = NextResponse.redirect(url);
   res.cookies.set(GOOGLE_STATE_COOKIE, "", {
-    ...sessionCookieOptions(0, origin.startsWith("https://")),
+    ...sessionCookieOptions(0, secure),
     maxAge: 0
   });
   return res;
@@ -49,6 +49,7 @@ function ensureProfile(db: LocalDb, userId: string, email: string, fullName: str
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const origin = request.nextUrl.origin;
+  const secure = requestIsHttps(request);
   const nextParam = searchParams.get("next");
   const errorParam = searchParams.get("error");
 
@@ -79,26 +80,32 @@ export async function GET(request: NextRequest) {
 
   if (errorParam) {
     const desc = searchParams.get("error_description") || errorParam;
-    return fail(origin, `Google sign-in was cancelled or denied: ${desc}`, desktop);
+    return fail(origin, `Google sign-in was cancelled or denied: ${desc}`, desktop, secure);
   }
 
   const code = searchParams.get("code");
   const state = searchParams.get("state");
-  if (!code || !state) return fail(origin, "Google did not return an authorization code.", desktop);
+  if (!code || !state) return fail(origin, "Google did not return an authorization code.", desktop, secure);
 
   if (!expectedState || !state || state.length !== expectedState.length ||
       !crypto.timingSafeEqual(Buffer.from(state), Buffer.from(expectedState))) {
-    return fail(origin, "Google sign-in state mismatch — please try again.", desktop);
+    return fail(origin, "Google sign-in state mismatch — please try again.", desktop, secure);
   }
 
   const cfg = getGoogleConfig();
-  if (!cfg) return fail(origin, "Google sign-in is not configured on this server.", desktop);
+  if (!cfg) return fail(origin, "Google sign-in is not configured on this server.", desktop, secure);
 
-  const { profile, error } = await exchangeGoogleCode(cfg, code, googleRedirectUri(origin));
-  if (error || !profile) return fail(origin, error || "Google sign-in failed.", desktop);
+  const redirectUri = googleRedirectUri(origin);
+  const { profile, error } = await exchangeGoogleCode(cfg, code, redirectUri);
+  if (error || !profile) {
+    const hint = /redirect_uri/i.test(error ?? "")
+      ? ` Add ${redirectUri} to the Google OAuth client's Authorized redirect URIs.`
+      : "";
+    return fail(origin, `${error || "Google sign-in failed."}${hint}`, desktop, secure);
+  }
 
   if (!profile.email_verified) {
-    return fail(origin, "Your Google account email is not verified.", desktop);
+    return fail(origin, "Your Google account email is not verified.", desktop, secure);
   }
 
   // Prefill flow: Google is used only to fill in the sign-up form (name + email).
@@ -113,7 +120,6 @@ export async function GET(request: NextRequest) {
     target.searchParams.set("prefill", "1");
     if (desktop) target.searchParams.set("desktop", "1");
     const res = NextResponse.redirect(target);
-    const secure = requestIsHttps(request);
     res.cookies.set(GOOGLE_PREFILL_COOKIE, payload, {
       ...sessionCookieOptions(GOOGLE_PREFILL_TTL_SECONDS, secure),
       httpOnly: true,
@@ -176,7 +182,6 @@ export async function GET(request: NextRequest) {
   writeDb(db);
 
   const res = NextResponse.redirect(target);
-  const secure = requestIsHttps(request);
   res.cookies.set(SESSION_COOKIE, token, sessionCookieOptions(undefined, secure));
   res.cookies.set(GOOGLE_STATE_COOKIE, "", { ...sessionCookieOptions(0, secure), maxAge: 0 });
   return res;

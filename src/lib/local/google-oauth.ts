@@ -27,8 +27,11 @@ export function isGoogleOAuthConfigured(): boolean {
 }
 
 export function googleRedirectUri(origin: string): string {
-  const site = process.env.NEXT_PUBLIC_SITE_URL?.trim();
-  const base = site && /^https?:\/\//.test(site) ? site.replace(/\/+$/, "") : origin.replace(/\/+$/, "");
+  // Always the origin the browser is actually on: the OAuth state cookie is
+  // stored on that host, so the callback has to come back to the same host.
+  // NEXT_PUBLIC_SITE_URL (e.g. the deployed Render URL) must not hijack local
+  // sign-ins, or the state cookie is missing on the callback host.
+  const base = origin.replace(/\/+$/, "");
   return `${base}/api/local-auth/google/callback`;
 }
 

@@ -46,7 +46,25 @@ export async function PATCH(request: NextRequest, { params }: Params) {
   const updates: Record<string, unknown> = {};
   if (typeof body.title === "string" && body.title.trim()) updates.title = body.title.trim().slice(0, 120);
   if (typeof body.pinned === "boolean") updates.pinned = body.pinned;
+  if (typeof body.archived === "boolean") updates.archived = body.archived;
   if (isValidModel(body.model_id)) updates.model_id = body.model_id;
+  if ("project_id" in body) {
+    const raw = body.project_id;
+    if (raw === null || raw === "") {
+      updates.project_id = null;
+    } else if (typeof raw === "string") {
+      const { data: project } = await supabase
+        .from("projects")
+        .select("id")
+        .eq("id", raw)
+        .eq("user_id", user.id)
+        .maybeSingle();
+      if (!project) return NextResponse.json({ error: "Project not found" }, { status: 404 });
+      updates.project_id = raw;
+    } else {
+      return NextResponse.json({ error: "Invalid project" }, { status: 400 });
+    }
+  }
 
   if (Object.keys(updates).length === 0) {
     return NextResponse.json({ error: "Nothing to update" }, { status: 400 });

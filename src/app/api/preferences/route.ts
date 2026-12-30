@@ -63,6 +63,17 @@ export async function PATCH(request: NextRequest) {
     updates.theme = body.theme;
   }
 
+  if (body.default_thinking !== undefined) {
+    const allowed = ["low", "medium", "high"];
+    if (body.default_thinking === null || body.default_thinking === "") {
+      updates.default_thinking = null;
+    } else if (typeof body.default_thinking === "string" && allowed.includes(body.default_thinking)) {
+      updates.default_thinking = body.default_thinking;
+    } else {
+      return NextResponse.json({ error: "Invalid thinking level" }, { status: 400 });
+    }
+  }
+
   if (typeof body.email_notifications === "boolean") {
     updates.email_notifications = body.email_notifications;
   }

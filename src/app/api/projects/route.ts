@@ -66,6 +66,15 @@ export async function POST(request: NextRequest) {
 
   if (error || !data) return NextResponse.json({ error: "Failed to create project" }, { status: 500 });
 
+  // A project created from a chat owns that chat from the start.
+  if (conversationId) {
+    await supabase
+      .from("conversations")
+      .update({ project_id: String(data.id) })
+      .eq("id", conversationId)
+      .eq("user_id", user.id);
+  }
+
   // Create the folder named after the project right away so it exists on disk
   // before the first file is written.
   const dir = projectDir(String(data.id));

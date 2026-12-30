@@ -18,6 +18,11 @@ export type NexusToolName =
   | "open_path"
   | "open_app"
   | "install_app"
+  | "list_apps"
+  | "find_app"
+  | "focus_app"
+  | "close_app"
+  | "list_windows"
   | "open_external"
   | "pick_directory"
   | "pick_file"
@@ -66,6 +71,36 @@ export interface NexusDesktopBridge {
   }>;
   /** Shows/hides the taskbar "AI is working" progress state and title label. */
   setActivity?(working: boolean, label?: string): Promise<boolean> | void;
+  /** Durable account backup (profiles, chats, projects) stored on this PC. */
+  backup?: {
+    read(email: string): Promise<{ ok: boolean; backup?: unknown; error?: string }>;
+    write(email: string, backup: unknown): Promise<{ ok: boolean; error?: string }>;
+  };
+  /** Persistent task memory (SQLite on this PC with JSON fallback). */
+  tasks?: {
+    list(): Promise<{ ok: boolean; engine?: string; tasks?: PersistentTask[] }>;
+    active(): Promise<{ ok: boolean; engine?: string; task?: PersistentTask | null }>;
+    get(id: string): Promise<{ ok: boolean; task?: PersistentTask | null }>;
+    save(task: PersistentTask): Promise<{ ok: boolean; task?: PersistentTask; error?: string }>;
+    remove(id: string): Promise<{ ok: boolean; removed?: boolean }>;
+  };
+}
+
+export interface PersistentTask {
+  id: string;
+  originalRequest: string;
+  objective: string;
+  completed: string[];
+  remaining: string[];
+  currentApp: string;
+  lastSuccessfulAction: string;
+  errors: string[];
+  nextPlannedAction: string;
+  conversationId?: string;
+  projectId?: string;
+  status: "active" | "paused" | "completed" | "failed";
+  createdAt: string;
+  updatedAt: string;
 }
 
 declare global {
@@ -89,6 +124,11 @@ const TOOL_LABELS: Record<NexusToolName, string> = {
   open_path: "Open a file or folder",
   open_app: "Launch an app on this computer",
   install_app: "Install an app on this computer with winget",
+  list_apps: "List installed applications on this computer",
+  find_app: "Find where an application is installed",
+  focus_app: "Switch to an open application",
+  close_app: "Close an application",
+  list_windows: "List open windows on this computer",
   open_external: "Open a URL in the browser",
   pick_directory: "Open a folder picker",
   pick_file: "Open a file picker",
@@ -525,6 +565,57 @@ export function parseDirectDesktopCommand(
     return lastApp ? { tool: "open_app", args: { name: lastApp } } : null;
   }
 
+  // Open a well-known folder on this PC (Downloads, Documents, Desktop, home).
+  const folderOpen = lower.match(
+    /^(?:open|show)(?:\s+me)?(?:\s+(?:the|my))?\s+(downloads|documents|desktop|home|pictures|videos|music)(?:\s+(?:folder|directory|dir))?$/
+  );
+  if (folderOpen) {
+    const which = folderOpen[1];
+    const rel = which === "home" ? "~" : `~/${which.charAt(0).toUpperCase()}${which.slice(1)}`;
+    return { tool: "open_path", args: { path: rel } };
+  }
+
+  // Close an app: "close discord", "close chrome and discord".
+  const closeMatch = lower.match(/^(?:close|quit|exit|kill)\s+(?:the\s+)?(?:(?:app|application|program|window)\s+)?([a-z0-9 ._+&-]+)$/);
+  if (closeMatch) {
+    const target = stripTail(closeMatch[1].trim().replace(/^(my|the)\s+/, ""));
+    if (target && /^[a-z0-9 ._+&-]+$/i.test(target) && target.length <= 60) {
+      return { tool: "close_app", args: { name: target } };
+    }
+  }
+
+  // Switch to an open app: "switch to discord", "focus chrome".
+  const focusMatch = lower.match(/^(?:switch\s+to|focus(?:\s+on)?|bring\s+up)\s+(?:the\s+)?([a-z0-9 ._+&-]+)$/);
+  if (focusMatch) {
+    const target = stripTail(focusMatch[1].trim().replace(/^(my|the)\s+/, ""));
+    if (target && /^[a-z0-9 ._+&-]+$/i.test(target) && target.length <= 60) {
+      return { tool: "focus_app", args: { name: target } };
+    }
+  }
+
+  // Find where an app is installed: "find chrome", "where is discord installed".
+  const findAppMatch = lower.match(
+    /^(?:find|locate|where\s+is)\s+(?:the\s+)?(?:(?:app|application|program)\s+)?([a-z0-9 ._+&-]+?)(?:\s+(?:installed|on\s+my\s+(?:pc|computer)))?$/
+  );
+  if (findAppMatch) {
+    const target = stripTail(findAppMatch[1].trim());
+    if (target && !/^[a-z0-9 ._+&-]+$/i.test(target) === false && target.length <= 60) {
+      if (/^(?:my\s+)?(?:files?|folder|downloads)$/.test(target)) {
+        // "find my files" → list downloads/home rather than treating it as an app.
+        return { tool: "list_dir", args: { path: "~" } };
+      }
+      return { tool: "find_app", args: { name: target } };
+    }
+  }
+
+  // List installed apps / running windows.
+  if (/^(?:list|show)(?:\s+me)?\s+(?:my\s+)?(?:installed\s+)?apps(?:\s+installed)?$/.test(lower)) {
+    return { tool: "list_apps", args: {} };
+  }
+  if (/^(?:what(?:'s|\s+is|\s+are)\s+(?:running|open)|(?:list|show)(?:\s+me)?\s+(?:the\s+)?(?:running\s+apps|open\s+windows|running\s+applications))$/.test(lower)) {
+    return { tool: "list_windows", args: {} };
+  }
+
   // Open a URL / site
   const openMatch = lower.match(/^(?:open|launch|visit|go to|start)\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+(?:app|application|website|site|page))?$/);
   if (openMatch) {
@@ -533,6 +624,11 @@ export function parseDirectDesktopCommand(
     if (/^(?:it|that|this|the app|the program|the game)$/i.test(target)) {
       return lastApp ? { tool: "open_app", args: { name: lastApp } } : null;
     }
+
+    // Native apps win over web shortcuts: "open discord" / "open spotify" /
+    // "open roblox" launch the installed application, not the website.
+    const app = APP_ALIASES[target];
+    if (app) return { tool: "open_app", args: { name: app } };
 
     const mapped = SITE_URLS[target];
     if (mapped) return { tool: "open_external", args: { url: mapped } };
@@ -543,8 +639,10 @@ export function parseDirectDesktopCommand(
       return { tool: "open_external", args: { url: `https://${target}` } };
     }
 
-    const app = APP_ALIASES[target];
-    if (app) return { tool: "open_app", args: { name: app } };
+    // "open discord and chrome" / "open chrome, notepad" is a multi-action
+    // request — never treat the whole phrase as one app name. Let
+    // parseDirectDesktopCommands split it into one call per app.
+    if (/[,]|\b(?:and|then)\b/i.test(target)) return null;
 
     // Anything else with a plain app/game name ("fortnite", "epic games launcher",
     // "counter strike 2") → let the desktop launcher resolve it against Start Menu,
@@ -555,6 +653,81 @@ export function parseDirectDesktopCommand(
   }
 
   return null;
+}
+
+/**
+ * Parse a message that asks for several actions in one go, e.g.
+ * "Open Discord and Chrome." / "Open chrome, then notepad" /
+ * "Close discord and steam". Returns one call per action, or an empty list.
+ */
+export function parseDirectDesktopCommands(
+  raw: string,
+  project?: ProjectContext | null,
+  lastApp?: string | null
+): NexusToolCall[] {
+  const text = raw.trim().replace(/[.!?]+$/, "");
+  if (!text) return [];
+
+  // Try the multi-action split FIRST: "Open Discord and Chrome" must become
+  // two open_app calls, not one app literally named "discord and chrome".
+  const parts = text
+    .split(/\s*(?:,|\band\b|\bthen\b)\s*/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const firstVerb = parts.length >= 2 ? parts[0].match(/^([a-z]+)\b/i)?.[1]?.toLowerCase() ?? "" : "";
+  const openBatch = /^(?:open|launch|start|visit|go)$/.test(firstVerb);
+  const closeBatch = /^(?:close|quit|exit|kill)$/.test(firstVerb);
+  const focusBatch = /^(?:focus|switch|find|locate)$/.test(firstVerb);
+  if (parts.length >= 2 && (openBatch || closeBatch || focusBatch)) {
+    const callList: NexusToolCall[] = [];
+    let inheritedApp = lastApp ?? null;
+    let valid = true;
+    // A later fragment starting with one of these words is a new command, not
+    // another app name ("open chrome then search for cats" → not a batch).
+    const OTHER_COMMAND_START =
+      /^(?:search|look|google|take|make|write|create|run|execute|play|show|list|tell|send|type|press|click|set|download|install|screenshot|capture|print|read|delete|remove|remember|remind)\b/i;
+    for (let i = 0; i < parts.length; i++) {
+      let part = parts[i];
+      const startsWithVerb = /^(?:open|launch|start|run|close|quit|exit|kill|focus|switch|find|visit|go)\b/i.test(part);
+      if (!startsWithVerb) {
+        if (i > 0 && OTHER_COMMAND_START.test(part)) {
+          valid = false;
+          break;
+        }
+        if (openBatch) {
+          part = `${firstVerb === "go" ? "open" : firstVerb} ${part}`;
+        } else if (closeBatch) {
+          part = `${firstVerb} ${part}`;
+        } else {
+          valid = false;
+          break;
+        }
+      } else if (i > 0) {
+        const verb = (part.match(/^([a-z]+)/i)?.[1] ?? "").toLowerCase();
+        const compatible =
+          (openBatch && /^(?:open|launch|start|visit|go)$/.test(verb)) ||
+          (closeBatch && /^(?:close|quit|exit|kill)$/.test(verb)) ||
+          (focusBatch && /^(?:focus|switch|find|locate)$/.test(verb));
+        if (!compatible) {
+          valid = false;
+          break;
+        }
+      }
+      const call = parseDirectDesktopCommand(part, project, inheritedApp);
+      if (!call) {
+        valid = false;
+        break;
+      }
+      if ((call.tool === "open_app" || call.tool === "install_app") && typeof call.args.name === "string") {
+        inheritedApp = call.args.name;
+      }
+      callList.push(call);
+    }
+    if (valid && callList.length >= 2) return callList;
+  }
+
+  const whole = parseDirectDesktopCommand(raw, project, lastApp);
+  return whole ? [whole] : [];
 }
 
 /** Turn a direct desktop tool result into readable assistant text. */
@@ -580,6 +753,30 @@ export function summarizeDesktopResult(call: NexusToolCall, res: Record<string, 
         }`;
       }
       return `Launched ${label}${res.process ? ` (${String(res.process)})` : ""}.`;
+    }
+    case "list_apps": {
+      const apps = Array.isArray(res.apps) ? (res.apps as { name?: string }[]) : [];
+      const lines = apps.slice(0, 80).map((a) => `- ${String(a.name ?? "")}`);
+      return `Installed applications (${String(res.count ?? apps.length)}):\n${lines.join("\n") || "(none found)"}`;
+    }
+    case "find_app": {
+      const name = String(res.name ?? call.args.name ?? "app");
+      return `Found ${name} — ${String(res.target ?? "unknown location")} (via ${String(res.resolvedVia ?? "unknown")}).`;
+    }
+    case "focus_app": {
+      return `Switched to ${String(res.name ?? call.args.name ?? "app")}${
+        typeof res.window === "string" && res.window ? ` ("${res.window}")` : ""
+      }.`;
+    }
+    case "close_app": {
+      return `Closed ${String(res.name ?? call.args.name ?? "app")}.`;
+    }
+    case "list_windows": {
+      const windows = Array.isArray(res.windows) ? (res.windows as { process?: string; title?: string }[]) : [];
+      const lines = windows
+        .slice(0, 50)
+        .map((w) => `- ${String(w.title || w.process || "window")}${w.process ? ` [${String(w.process)}]` : ""}`);
+      return `Open windows (${String(res.count ?? windows.length)}):\n${lines.join("\n") || "(none)"}`;
     }
     case "install_app": {
       const label = String(res.name ?? call.args.name ?? "app");

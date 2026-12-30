@@ -208,7 +208,7 @@ const TABLE_DEFAULTS: Record<string, LocalRow> = {
     tone: "balanced",
     language: "auto"
   },
-  conversations: { title: "New chat", pinned: false },
+  conversations: { title: "New chat", pinned: false, project_id: null, archived: false },
   messages: { model_id: null, provider: null, attachments: null, tokens_used: null },
   favorite_models: {},
   uploaded_files: { conversation_id: null },

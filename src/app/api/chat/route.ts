@@ -20,6 +20,7 @@ import { streamModel } from "@/lib/providers/adapters";
 import { buildSystemPrompt } from "@/lib/instructions";
 import { projectDir } from "@/lib/projects";
 import { titleFromMessage } from "@/lib/utils";
+import { detectConversationIntent, isSubstantiallySimilar } from "@/lib/repetition";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -157,6 +158,30 @@ export async function POST(request: NextRequest) {
     if (lastAssistant) {
       await supabase.from("messages").delete().eq("id", lastAssistant.id).eq("user_id", user.id);
     }
+    // Edit-and-resend: the last user message was rewritten on the client, so
+    // update the stored copy instead of leaving the stale text behind.
+    if (body.editedUser === true) {
+      const edited = messages[messages.length - 1];
+      const { data: lastUser } = await supabase
+        .from("messages")
+        .select("id")
+        .eq("conversation_id", conversationId)
+        .eq("user_id", user.id)
+        .eq("role", "user")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (lastUser) {
+        await supabase
+          .from("messages")
+          .update({
+            content: edited.content,
+            attachments: (edited.images ?? []).map((src) => ({ type: "image", src }))
+          })
+          .eq("id", lastUser.id)
+          .eq("user_id", user.id);
+      }
+    }
   }
 
   // 6. Fetch custom instructions (server-side only)
@@ -184,6 +209,13 @@ export async function POST(request: NextRequest) {
       projectResolved = true;
       projectName = String(proj.name);
       projectDirPath = projectDir(projectId) ?? "";
+      // Attaching a project to a chat files the chat inside that project so it
+      // shows under the project in the sidebar and project page.
+      await supabase
+        .from("conversations")
+        .update({ project_id: projectId })
+        .eq("id", conversationId)
+        .eq("user_id", user.id);
       const { data: pf } = await supabase
         .from("project_files")
         .select("path")
@@ -211,6 +243,10 @@ export async function POST(request: NextRequest) {
   if (promptOptions.desktop) {
     systemPrompt +=
       "\n\n## FINAL REMINDER — COMPUTER CONTROL IS ACTIVE\nYou are running inside the Nexus AI Desktop app with computer control enabled by the user. You CAN open apps, open websites, run commands, read/write files, take screenshots and inspect the computer by emitting a ```nexus-tool JSON block. Do NOT refuse with \"I can't control your computer\" — emit the tool block instead. Example — user: 'open google' → write a short sentence then:\n```nexus-tool\n{\"tool\":\"open_external\",\"args\":{\"url\":\"https://www.google.com\"}}\n```";
+  }
+
+  if (typeof body.taskContext === "string" && body.taskContext.trim()) {
+    systemPrompt += `\n\n${body.taskContext.trim().slice(0, 8000)}`;
   }
 
   // 6b. Fit the history inside the model's real context window. Relayed models
@@ -244,6 +280,23 @@ export async function POST(request: NextRequest) {
 
   const fittedMessages = fitHistory(messages, modelDef);
 
+  // Most recent assistant reply before this turn — used for duplicate-response
+  // detection so the free Nemotron relay cannot loop on the same answer.
+  const lastUserIdx = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === "user") return i;
+    return messages.length - 1;
+  })();
+  let previousAssistant = "";
+  for (let i = lastUserIdx - 1; i >= 0; i--) {
+    if (messages[i].role === "assistant" && messages[i].content.trim()) {
+      previousAssistant = messages[i].content;
+      break;
+    }
+  }
+  if (previousAssistant) {
+    systemPrompt += `\n\n## Conversation continuity rules\n- Answer the LATEST user message. Never repeat a previous assistant reply verbatim or near-verbatim.\n- Greetings ("yo", "wsp", "hey") get a short natural greeting back — not a task report.\n- "verify it" checks the most recent task/action using real tool results and reports what actually succeeded or failed.\n- "continue" resumes the unfinished task if one exists.\n`;
+  }
+
   // 7. Stream provider response via SSE to client and persist on completion
   const encoder = new TextEncoder();
   const resolvedConversationId = conversationId;
@@ -261,8 +314,42 @@ export async function POST(request: NextRequest) {
       send({ type: "meta", conversationId: resolvedConversationId, model: modelDef.id });
 
       let assistantText = "";
-      let reasoningText = "";
       let reasoningStartedAt = 0;
+      // Greeting fast path: pure greetings never need a model turn (free relays
+      // otherwise invent tasks or repeat old answers). Persist + answer locally.
+      const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
+      const greetingOnly =
+        lastUserMsg &&
+        !lastUserMsg.images?.length &&
+        detectConversationIntent(lastUserMsg.content) === "greeting";
+      if (greetingOnly) {
+        const raw = lastUserMsg!.content.trim().toLowerCase();
+        const reply = /^(?:wsp|sup|wass?up|what'?s\s+up)$/.test(raw)
+          ? "Not much! What are you working on?"
+          : "Hey! What's up?";
+        send({ type: "text", text: reply });
+        try {
+          await supabase.from("messages").insert({
+            conversation_id: resolvedConversationId,
+            user_id: user.id,
+            role: "assistant",
+            content: reply,
+            model_id: modelDef.id,
+            provider: modelDef.provider,
+            tokens_used: null,
+            attachments: [{ type: "meta", turnMs: Date.now() - requestStartedAt }]
+          });
+        } catch {
+          // persistence failure must not break the reply
+        }
+        send({ type: "done", failed: false, model: modelDef.id });
+        try {
+          controller.close();
+        } catch {
+          // already closed
+        }
+        return;
+      }
       let usage: { promptTokens?: number; completionTokens?: number } | undefined;
       let failed = false;
 
@@ -278,95 +365,154 @@ export async function POST(request: NextRequest) {
       const CONTINUE_PROMPT =
         "Your previous reply was cut off by the output length limit. Continue exactly where you stopped — do not repeat anything already written, and if you were inside a code block, continue the code seamlessly.";
 
+      // Limited regeneration if the model repeats its previous answer. A
+      // repeat is detected while streaming; the stream is aborted, the client
+      // is told to clear the partial text, and the same model retries with an
+      // anti-repetition instruction (at most 2 retries).
+      const MAX_REPEAT_RETRIES = 2;
+      let repeatRetries = 0;
+      let repeatedOut = false;
       try {
-        for (let attempt = 0; attempt <= MAX_CONTINUATIONS; attempt++) {
-          let truncated = false;
-          let errored = "";
-          for await (const chunk of streamModel({
-            model: activeModel.id,
-            messages: convoMessages,
-            system: systemPrompt,
-            temperature,
-            maxTokens,
-            signal: request.signal
-          })) {
-            if (chunk.type === "text") {
-              assistantText += chunk.text;
-              send({ type: "text", text: chunk.text });
-            } else if (chunk.type === "reasoning") {
-              if (!reasoningStartedAt) reasoningStartedAt = Date.now();
-              reasoningText += chunk.text;
-              send({ type: "reasoning", text: chunk.text });
-            } else if (chunk.type === "done") {
-              usage = chunk.usage;
-              truncated = chunk.finishReason === "length";
-            } else if (chunk.type === "error") {
-              errored = chunk.message;
-            }
+        outer: for (let repeatTry = 0; repeatTry <= MAX_REPEAT_RETRIES; repeatTry++) {
+          if (repeatTry > 0) {
+            assistantText = "";
+            reasoningStartedAt = 0;
+            usage = undefined;
+            send({ type: "reset-text" });
+            send({ type: "reasoning-reset" });
+            activeModel = modelDef;
+            fallbackIdx = 0;
+            contextRetry = 0;
+            convoMessages = fitHistory(messages, activeModel);
           }
-          if (request.signal.aborted) break;
-
-          // Nothing written yet and the model errored → if it's a context-length
-          // rejection, shrink the history and retry the same model before failing
-          // over. Otherwise try the next best model from the start.
-          if (errored && assistantText.length === 0) {
-            if (isContextError(errored) && contextRetry < 2) {
-              contextRetry += 1;
-              const scale = contextRetry === 1 ? 0.55 : 0.3;
-              convoMessages = fitHistory(messages, activeModel, scale);
-              send({
-                type: "status",
-                message: "Conversation was too long for this model — trimmed older history and retrying…"
-              });
-              attempt--; // retry doesn't burn a continuation round
-              continue;
+          let lastCheckedLen = 0;
+          let repeatedThisPass = false;
+          for (let attempt = 0; attempt <= MAX_CONTINUATIONS; attempt++) {
+            let truncated = false;
+            let errored = "";
+            const upstream = new AbortController();
+            const onReqAbort = () => upstream.abort();
+            if (request.signal.aborted) upstream.abort();
+            else request.signal.addEventListener("abort", onReqAbort, { once: true });
+            try {
+              for await (const chunk of streamModel({
+                model: activeModel.id,
+                messages: convoMessages,
+                system: systemPrompt,
+                temperature,
+                maxTokens,
+                signal: upstream.signal
+              })) {
+                if (chunk.type === "text") {
+                  assistantText += chunk.text;
+                  send({ type: "text", text: chunk.text });
+                  if (
+                    !repeatedThisPass &&
+                    previousAssistant &&
+                    assistantText.length >= 60 &&
+                    assistantText.length >= lastCheckedLen + 60
+                  ) {
+                    lastCheckedLen = assistantText.length;
+                    if (isSubstantiallySimilar(assistantText, previousAssistant)) {
+                      repeatedThisPass = true;
+                      upstream.abort();
+                      break;
+                    }
+                  }
+                } else if (chunk.type === "reasoning") {
+                  // Private reasoning is never forwarded to the client as text.
+                  // Only signal that the model is thinking (for the timer).
+                  if (!reasoningStartedAt) reasoningStartedAt = Date.now();
+                  send({ type: "reasoning" });
+                } else if (chunk.type === "done") {
+                  usage = chunk.usage;
+                  truncated = chunk.finishReason === "length";
+                } else if (chunk.type === "error") {
+                  errored = chunk.message;
+                }
+              }
+            } catch (streamErr) {
+              if (!repeatedThisPass && !request.signal.aborted) {
+                errored = streamErr instanceof Error ? streamErr.message : "Stream failed";
+              }
+            } finally {
+              request.signal.removeEventListener("abort", onReqAbort);
             }
+            if (repeatedThisPass) break;
+            if (request.signal.aborted) break outer;
+
+            // Nothing written yet and the model errored → if it's a context-length
+            // rejection, shrink the history and retry the same model before failing
+            // over. Otherwise try the next best model from the start.
+            if (errored && assistantText.length === 0) {
+              if (isContextError(errored) && contextRetry < 2) {
+                contextRetry += 1;
+                const scale = contextRetry === 1 ? 0.55 : 0.3;
+                convoMessages = fitHistory(messages, activeModel, scale);
+                send({
+                  type: "status",
+                  message: "Conversation was too long for this model — trimmed older history and retrying…"
+                });
+                attempt--; // retry doesn't burn a continuation round
+                continue;
+              }
+              const next = fallbacks[fallbackIdx++];
+              if (next) {
+                activeModel = next;
+                contextRetry = 0;
+                // A failed model's partial thinking isn't relevant to its replacement.
+                if (reasoningStartedAt) {
+                  reasoningStartedAt = 0;
+                  send({ type: "reasoning-reset" });
+                }
+                send({
+                  type: "status",
+                  message: `${modelDef.name} failed — switching to ${next.name}…`
+                });
+                send({ type: "meta", conversationId: resolvedConversationId, model: next.id, switched: true });
+                convoMessages = fitHistory(messages, next);
+                attempt--; // a model failure doesn't burn a continuation round
+                continue;
+              }
+              failed = true;
+              send({ type: "error", message: errored });
+              break outer;
+            }
+
+            if (!truncated || assistantText.length === 0) break;
+
+            // Cut off by the token cap → switch to the next best model to finish.
             const next = fallbacks[fallbackIdx++];
             if (next) {
               activeModel = next;
-              contextRetry = 0;
-              // A failed model's partial thinking isn't relevant to its replacement.
-              if (reasoningText.length > 0) {
-                reasoningText = "";
-                reasoningStartedAt = 0;
-                send({ type: "reasoning-reset" });
-              }
               send({
                 type: "status",
-                message: `${modelDef.name} failed — switching to ${next.name}…`
+                message: `Token limit reached — switching to ${next.name} to continue…`
               });
               send({ type: "meta", conversationId: resolvedConversationId, model: next.id, switched: true });
-              convoMessages = fitHistory(messages, next);
-              attempt--; // a model failure doesn't burn a continuation round
-              continue;
+            } else {
+              send({ type: "status", message: "Reply was cut off — continuing automatically…" });
             }
-            failed = true;
-            send({ type: "error", message: errored });
+            convoMessages = fitHistory(
+              [
+                ...messages,
+                { role: "assistant", content: assistantText },
+                { role: "user", content: CONTINUE_PROMPT }
+              ],
+              activeModel
+            );
+          }
+
+          if (!repeatedThisPass) break;
+          if (repeatRetries >= MAX_REPEAT_RETRIES) {
+            repeatedOut = true;
             break;
           }
+          repeatRetries++;
+          send({ type: "status", message: "Repeating the previous answer — regenerating…" });
+          systemPrompt += `
 
-          if (!truncated || assistantText.length === 0) break;
-
-          // Cut off by the token cap → switch to the next best model to finish.
-          const next = fallbacks[fallbackIdx++];
-          if (next) {
-            activeModel = next;
-            send({
-              type: "status",
-              message: `Token limit reached — switching to ${next.name} to continue…`
-            });
-            send({ type: "meta", conversationId: resolvedConversationId, model: next.id, switched: true });
-          } else {
-            send({ type: "status", message: "Reply was cut off — continuing automatically…" });
-          }
-          convoMessages = fitHistory(
-            [
-              ...messages,
-              { role: "assistant", content: assistantText },
-              { role: "user", content: CONTINUE_PROMPT }
-            ],
-            activeModel
-          );
+REGENERATE: Your last draft repeated the previous assistant reply almost word for word. Write a fresh answer to the latest user message only — do not reuse the previous answer.`;
         }
       } catch (err) {
         failed = true;
@@ -378,16 +524,13 @@ export async function POST(request: NextRequest) {
       if (assistantText.length > 0) {
         const tokens = usage?.completionTokens ?? null;
         const turnMs = Date.now() - requestStartedAt;
-        const reasoningAtt = reasoningText.trim()
-          ? {
-              type: "reasoning",
-              text: reasoningText,
-              durationMs: reasoningStartedAt ? Date.now() - reasoningStartedAt : undefined
-            }
-          : null;
-        // Always remember the turn duration on the assistant message so the
-        // "Done · Ns" pill is still there when the conversation is reopened.
-        const attachments = reasoningAtt ? [{ ...reasoningAtt, turnMs }] : [{ type: "meta", turnMs }];
+        // Only the duration is persisted — never the raw private reasoning text.
+        const metaAtt = {
+          type: "meta" as const,
+          turnMs,
+          reasoningMs: reasoningStartedAt ? Math.max(0, Date.now() - reasoningStartedAt) : undefined
+        };
+        const attachments = [metaAtt];
         await supabase.from("messages").insert({
           conversation_id: resolvedConversationId,
           user_id: user.id,

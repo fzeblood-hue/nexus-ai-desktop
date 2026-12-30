@@ -77,6 +77,12 @@ export async function DELETE(_request: NextRequest, { params }: Params) {
     .maybeSingle();
   if (!project) return NextResponse.json({ error: "Project not found" }, { status: 404 });
 
+  // Chats in this project go back to plain history instead of dangling.
+  await supabase
+    .from("conversations")
+    .update({ project_id: null })
+    .eq("user_id", user.id)
+    .eq("project_id", id);
   await supabase.from("project_files").delete().eq("project_id", id).eq("user_id", user.id);
   await supabase.from("projects").delete().eq("id", id).eq("user_id", user.id);
   removeProjectDir(id);

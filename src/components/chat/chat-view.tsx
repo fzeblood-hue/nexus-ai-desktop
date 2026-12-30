@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   AudioLines,
@@ -11,18 +12,21 @@ import {
   Copy,
   Download,
   FileCode2,
+  FileText,
   FolderKanban,
   FolderOpen,
   FolderPlus,
   MessageSquarePlus,
   Mic,
   MonitorDown,
+  MoreHorizontal,
+  PanelRight,
   ShieldAlert,
   Paperclip,
   Pencil,
   Plus,
   RefreshCw,
-  RotateCw,
+  RotateCcw,
   Square,
   ThumbsDown,
   ThumbsUp,
@@ -35,9 +39,7 @@ import { ArtifactPreview, RichMessage } from "@/components/chat/artifact";
 import { Spinner } from "@/components/ui/spinner";
 import { Skeleton, SoundWave, TabPill } from "@/components/ui/motion-kit";
 import SignalOrb, { type SignalOrbState } from "@/components/ui/signal-orb";
-import ElectricBorder from "@/components/ui/electric-border";
 import { ToolRun, type ToolStep } from "@/components/chat/tool-activity";
-import { ThoughtBlock } from "@/components/chat/thought-block";
 import { ReplyStatus } from "@/components/chat/reply-status";
 import { AutoJbModal, type AutoJbPreset } from "@/components/chat/auto-jb-modal";
 import { ModelPicker, ThinkMenu, THINK_VALUES, type ThinkValue } from "@/components/chat/model-picker";
@@ -45,18 +47,35 @@ import { renderClipFromFrames } from "@/lib/video/render-clip";
 import { useUiPrefs } from "@/lib/use-ui-prefs";
 import { playSound } from "@/lib/sound";
 import { looksLikeRefusal } from "@/lib/jailbreak";
+import { TaskProgress, TaskHistory } from "@/components/chat/task-progress";
+import { planSteps, runTask, formatTaskOutcomes } from "@/lib/task-engine";
 import {
   describeToolCall,
   executeDesktopTool,
   isBuiltinTool,
   parseDirectDesktopCommand,
+  parseDirectDesktopCommands,
   parseNexusToolCall,
   stripToolBlocks,
   summarizeDesktopResult,
   syncProjectToDesktop,
   type NexusToolCall,
+  type PersistentTask,
   type ProjectContext
 } from "@/lib/desktop";
+import {
+  createTaskRecord,
+  formatTaskPrompt,
+  getTask,
+  isActionableRequest,
+  isConversationalQuestion,
+  latestActiveTask,
+  latestTask,
+  saveTask,
+  taskReport,
+  listTasks
+} from "@/lib/task-memory";
+import { detectConversationIntent } from "@/lib/repetition";
 import { cn } from "@/lib/utils";
 import {
   CONTROL_EVENT,
@@ -239,11 +258,26 @@ function looksUnfinished(raw: string): boolean {
   return UNFINISHED_PATTERNS.some((re) => re.test(t));
 }
 
+// Only first-person/standalone completion claims count — a stray word like
+// "built" or "ready" inside a question ("something you built earlier?") is not
+// a claim that the current task is done.
 const COMPLETION_CLAIM_PATTERN =
-  /\b(?:all done|done|finished|completed?|built|created|installed|launched|opened|ready|all set|it'?s (?:running|open|live)|works now|working now|up and running)\b/i;
+  /^\s*(?:all done|done|finished|all set|complete)[\s.!]*$|\b(?:i'?ve\s+(?:now\s+)?(?:built|created|installed|launched|opened|finished|completed|fixed)|i\s+(?:have\s+)?(?:built|created|installed|launched|finished|completed|fixed)|it'?s\s+(?:now\s+)?(?:running|open|live|working|fixed|done)|everything(?:'s|\s+is)\s+(?:running|open|live|working|ready)|works\s+now|working\s+now|up\s+and\s+running|task\s+(?:is\s+)?(?:complete|done|finished)|successfully\s+(?:built|created|installed|launched|opened|fixed))\b/i;
+
+/** A reply that asks the user something is a valid stopping point, not a half-finished task. */
+function looksLikeClarifyingQuestion(raw: string): boolean {
+  const t = (raw ?? "").trim();
+  if (!t) return false;
+  if (/\?\s*$/.test(t)) return true;
+  const questions = t.split("?").length - 1;
+  return questions > 0 && /\b(?:which|what|would you|do you|should i|can you tell|let me know|in mind|clarify|do you want)\b/i.test(t);
+}
 
 function looksLikeCompletionClaim(raw: string): boolean {
-  return COMPLETION_CLAIM_PATTERN.test(raw ?? "");
+  const t = (raw ?? "").trim();
+  if (!t) return false;
+  if (looksLikeClarifyingQuestion(t)) return false;
+  return COMPLETION_CLAIM_PATTERN.test(t);
 }
 
 function parseToolResult(content: string): { name: string; status: "done" | "error" | "denied"; body: string } | null {
@@ -294,6 +328,7 @@ function mapRows(rows: MessageRow[]): ChatMessage[] {
         id: m.id,
         role: m.role as "user" | "assistant",
         content: toolResult ? toolResult.body : m.content,
+        createdAt: m.created_at,
         model_id: m.model_id,
         provider: m.provider,
         images: isMedia || (m.role === "assistant" && imgs.length > 0) ? undefined : imgs.length ? imgs : undefined,
@@ -313,6 +348,13 @@ function mapRows(rows: MessageRow[]): ChatMessage[] {
         tool: toolResult ? { name: toolResult.name, status: toolResult.status } : undefined
       };
     });
+}
+
+function formatMsgTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 // Memoised so app-shell state changes (sidebar open, route changes) don't
@@ -359,12 +401,18 @@ export const ChatView = memo(function ChatView() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Record<string, "up" | "down">>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [convMenuOpen, setConvMenuOpen] = useState(false);
+  const [renamingConvo, setRenamingConvo] = useState(false);
+  const [convoTitle, setConvoTitle] = useState("");
+  const [renameDraft, setRenameDraft] = useState("");
+  const [exportedNote, setExportedNote] = useState(false);
 
   // Composer controls
   const [mode, setMode] = useState<BuilderMode>("build");
   const [think, setThink] = useState(2);
-  const [autoContinue, setAutoContinue] = useState(true);
-  const [autoJb, setAutoJb] = useState(true);
+  const [autoContinue] = useState(true);
   const [jbOpen, setJbOpen] = useState(false);
   const [jbInstructions, setJbInstructions] = useState("");
   const [jbPresets, setJbPresets] = useState<AutoJbPreset[]>([]);
@@ -413,6 +461,58 @@ export const ChatView = memo(function ChatView() {
     if (typeof name === "string" && name.trim() && !/^(it|that|this|then)$/i.test(name.trim())) {
       lastAppRef.current = name.trim();
     }
+  }, []);
+  // Persistent task memory — current task being executed + unfinished tasks
+  // restored from SQLite/localStorage on launch.
+  const activeTaskRef = useRef<PersistentTask | null>(null);
+  const [currentTask, setCurrentTask] = useState<PersistentTask | null>(null);
+  const [unfinishedTask, setUnfinishedTask] = useState<PersistentTask | null>(null);
+  const [taskRunning, setTaskRunning] = useState(false);
+  const [taskCurrentStep, setTaskCurrentStep] = useState<string | null>(null);
+  const [taskHistory, setTaskHistory] = useState<PersistentTask[]>([]);
+  const [taskHistoryOpen, setTaskHistoryOpen] = useState(false);
+  const [workPanelOpen, setWorkPanelOpen] = useState(false);
+  const taskAbortRef = useRef<AbortController | null>(null);
+  const refreshTaskHistory = useCallback(() => {
+    void listTasks()
+      .then((tasks) => setTaskHistory(tasks))
+      .catch(() => {
+        // storage unavailable — fine
+      });
+  }, []);
+  const setTask = useCallback(
+    (task: PersistentTask | null) => {
+      activeTaskRef.current = task;
+      setCurrentTask(task);
+      if (task) setUnfinishedTask(task.status === "active" || task.status === "paused" ? task : null);
+      refreshTaskHistory();
+    },
+    [refreshTaskHistory]
+  );
+
+  // Context recovery: load unfinished tasks on startup and surface a resume bar.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const tasks = await listTasks();
+        if (cancelled) return;
+        setTaskHistory(tasks);
+        const pending =
+          tasks.find(
+            (t) =>
+              (t.status === "active" || t.status === "paused") &&
+              isActionableRequest(t.originalRequest ?? "") &&
+              !isConversationalQuestion(t.originalRequest ?? "")
+          ) ?? null;
+        if (pending) setUnfinishedTask(pending);
+      } catch {
+        // storage unavailable — fine
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Scroll state — never yank the user while they read; offer a jump button instead.
@@ -506,8 +606,6 @@ export const ChatView = memo(function ChatView() {
   }, []);
 
   useEffect(() => {
-    setAutoContinue(readBool("nexus-auto-continue", true));
-    setAutoJb(readBool("nexus-auto-jb", true));
     try {
       setJbInstructions(localStorage.getItem("nexus-auto-jb-instructions") || "");
       const savedPresets = JSON.parse(localStorage.getItem("nexus-auto-jb-presets") || "[]");
@@ -533,7 +631,7 @@ export const ChatView = memo(function ChatView() {
     };
   }, []);
 
-  const selectProject = useCallback((id: string | null, name: string | null) => {
+  const selectProject = useCallback((id: string | null, name: string | null, persistToChat = true) => {
     setProjectId(id);
     setProjectMenuOpen(false);
     projectIdRef.current = id;
@@ -543,6 +641,18 @@ export const ChatView = memo(function ChatView() {
       else localStorage.removeItem("nexus-active-project");
     } catch {
       // storage unavailable
+    }
+    // Choosing a project in the chat bar files the current chat inside that
+    // project (and removing it returns the chat to plain history).
+    const convoId = conversationIdRef.current;
+    if (persistToChat && convoId) {
+      void fetch(`/api/conversations/${convoId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: id })
+      })
+        .then(() => notifyConversationsChanged())
+        .catch(() => {});
     }
   }, []);
 
@@ -626,6 +736,7 @@ export const ChatView = memo(function ChatView() {
       });
       setProjects((prev) => [{ id: res.project.id, name: res.project.name }, ...prev]);
       selectProject(res.project.id, res.project.name);
+      notifyConversationsChanged();
       setNewProjectName("");
       // Desktop app: create the named project folder on this PC immediately.
       if (window.nexusDesktop) {
@@ -658,6 +769,9 @@ export const ChatView = memo(function ChatView() {
           available[0]?.id ||
           "";
         setModelId(preferred);
+        const prefThink = prefsRes.preferences?.default_thinking;
+        if (prefThink === "low") setThink(0);
+        else if (prefThink === "high") setThink(2);
         setModelsLoaded(true);
       } catch (e) {
         if (!cancelled) {
@@ -679,7 +793,7 @@ export const ChatView = memo(function ChatView() {
       setError(null);
       try {
         const convo = await apiFetch<{
-          conversation: { id: string; model_id: string };
+          conversation: { id: string; model_id: string; title?: string; project_id?: string | null };
           messages: MessageRow[];
         }>(`/api/conversations/${id}`);
         // A newer switch (or New chat) started while this load was in flight —
@@ -687,7 +801,15 @@ export const ChatView = memo(function ChatView() {
         if (epoch !== chatEpochRef.current) return;
         setConversationId(convo.conversation.id);
         conversationIdRef.current = convo.conversation.id;
+        setConvoTitle(convo.conversation.title ?? "");
+        setEditingId(null);
+        setRenamingConvo(false);
         setModelId(convo.conversation.model_id);
+        // A chat filed in a project opens with that project attached so new
+        // files land in the right folder.
+        if (convo.conversation.project_id) {
+          selectProject(convo.conversation.project_id, null, false);
+        }
         const loaded = mapRows(convo.messages);
         // Restore the live preview card the last turn attached, if any — re-reading
         // the current project file so old or truncated copies never come back.
@@ -752,7 +874,7 @@ export const ChatView = memo(function ChatView() {
         if (epoch === chatEpochRef.current) setLoading(false);
       }
     },
-    [router]
+    [router, selectProject]
   );
 
   // The chat stays mounted across navigation, so the URL drives which
@@ -911,7 +1033,7 @@ export const ChatView = memo(function ChatView() {
   }, []);
 
   const runCompletion = useCallback(
-    async (history: IncomingMessage[], assistantId: string, regenerate: boolean): Promise<string> => {
+    async (history: IncomingMessage[], assistantId: string, regenerate: boolean, editedUser = false): Promise<string> => {
       let resultText = "";
       const turnStart = Date.now();
       let turnMs: number | undefined;
@@ -965,14 +1087,21 @@ export const ChatView = memo(function ChatView() {
           model: modelId,
           messages: history,
           regenerate,
+          editedUser,
           mode,
           think: THINK_VALUES[think],
           autoContinue,
-          jailbreak: autoJb,
+          jailbreak: true,
           customInstructions: jbInstructions,
           desktop: desktopReady && controlMode,
           projectId: projectIdRef.current ?? undefined,
-          projectName: projectNameRef.current ?? undefined
+          projectName: projectNameRef.current ?? undefined,
+          taskContext:
+            activeTaskRef.current &&
+            activeTaskRef.current.status === "active" &&
+            isActionableRequest(history[history.length - 1]?.content ?? "")
+              ? formatTaskPrompt(activeTaskRef.current)
+              : undefined
         });
         // Retry once on a dropped connection instead of surfacing "Failed to fetch".
         let res: Response | null = null;
@@ -1012,7 +1141,6 @@ export const ChatView = memo(function ChatView() {
         const decoder = new TextDecoder();
         let buffer = "";
         let full = "";
-        let reasoningText = "";
 
         // eslint-disable-next-line no-constant-condition
         while (true) {
@@ -1072,23 +1200,23 @@ export const ChatView = memo(function ChatView() {
                   }
                   speechStreamRef.current.push(evt.text);
                 }
-              } else if (evt.type === "reasoning" && typeof evt.text === "string") {
+              } else if (evt.type === "reset-text") {
+                full = "";
+                pendingContent = "";
+                updateAssistant("");
+              } else if (evt.type === "reasoning") {
+                // Private reasoning is never rendered or stored as chat text —
+                // only track that thinking started so the timer can measure it.
                 if (!reasoningStart) reasoningStart = Date.now();
-                reasoningText += evt.text;
-                pendingReasoning = reasoningText;
                 setWaitNote(null);
-                scheduleFlush();
               } else if (evt.type === "reasoning-reset") {
-                reasoningText = "";
-                pendingReasoning = "";
                 reasoningStart = 0;
-                scheduleFlush();
               } else if (evt.type === "status" && typeof evt.message === "string") {
                 setWaitNote(evt.message);
               } else if (evt.type === "error" && typeof evt.message === "string") {
                 setError(evt.message);
               } else if (evt.type === "done") {
-                if (reasoningStart && reasoningText) {
+                if (reasoningStart) {
                   reasoningMs = Date.now() - reasoningStart;
                 }
                 turnMs = Date.now() - turnStart;
@@ -1179,7 +1307,7 @@ export const ChatView = memo(function ChatView() {
       }
       return resultText;
     },
-    [modelId, mode, think, autoContinue, autoJb, desktopReady, controlMode]
+    [modelId, mode, think, autoContinue, desktopReady, controlMode]
   );
 
   const requestToolApproval = useCallback((call: NexusToolCall) => {
@@ -1212,32 +1340,50 @@ export const ChatView = memo(function ChatView() {
     }
     setProjectMenuOpen(false);
     setError(null);
+    const label = projectNameRef.current ?? "project";
     try {
-      // Always go through the server route first: it resolves the current
-      // (project-named) folder, creates it if missing, migrates legacy UUID
-      // folders and brings Explorer to the front.
+      const info = projectInfoRef.current;
+      const bridge = typeof window !== "undefined" ? window.nexusDesktop : undefined;
+
+      // Desktop app: open the real local folder through the main process, which
+      // verifies an Explorer window actually appeared for that exact path.
+      if (bridge?.openPath && info?.dir) {
+        const sep = info.dir.includes("\\") && !info.dir.includes("/") ? "\\" : "/";
+        const target = rel ? `${info.dir.replace(/[\\/]+$/, "")}${sep}${rel.split("/").join(sep)}` : info.dir;
+        const res = await bridge.openPath(target);
+        if (res && res.ok === true) {
+          setProjectNote(rel ? `Opened ${rel} from ${label}` : `Opened the ${label} folder`);
+          setTimeout(() => setProjectNote(null), 6000);
+          return;
+        }
+        // Path missing/not local (cloud project) — fall through to sync + open.
+        if (res && res.error && !/does not exist|access denied|no path/i.test(res.error)) {
+          throw new Error(res.error);
+        }
+      }
+
+      // Local server route — verified: the route only returns ok when Explorer
+      // actually opened the folder (or the file launched).
       try {
-        await apiFetch(`/api/projects/${pid}/open`, {
+        const res = await apiFetch<{ ok?: boolean; opened?: string; error?: string }>(`/api/projects/${pid}/open`, {
           method: "POST",
           body: JSON.stringify(rel ? { path: rel } : { folder: true })
         });
+        if (!res || res.ok !== true) throw new Error(res?.error || "Could not open that folder");
       } catch (apiErr) {
-        const info = projectInfoRef.current;
         // Cloud-hosted projects live on the server: save them to this PC first,
-        // then open the local copy.
+        // then open the local verified copy.
         if (window.nexusDesktop) {
           const synced = await syncProjectToDesktop(pid, info?.name ?? projectNameRef.current ?? "project", rel);
           if (!synced || synced.ok === false) {
             throw new Error(synced?.error || "Could not sync the project to this PC");
           }
-          const label = projectNameRef.current ?? "project";
           setProjectNote(`Saved ${label} to Documents\\Nexus Projects and opened it`);
           setTimeout(() => setProjectNote(null), 6000);
           return;
         }
         throw apiErr;
       }
-      const label = projectNameRef.current ?? "project";
       setProjectNote(rel ? `Opened ${rel} from ${label}` : `Opened the ${label} folder`);
       setTimeout(() => setProjectNote(null), 6000);
     } catch (e) {
@@ -1353,12 +1499,22 @@ export const ChatView = memo(function ChatView() {
           }
         }
       }
+      // Desktop app: use the verified local folder open when the project lives
+      // on this PC, so we never report success unless Explorer really opened.
+      if (typeof window !== "undefined" && window.nexusDesktop?.openPath && proj.dir) {
+        const sep = proj.dir.includes("\\") && !proj.dir.includes("/") ? "\\" : "/";
+        const target = rel ? `${proj.dir.replace(/[\\/]+$/, "")}${sep}${rel.split("/").join(sep)}` : proj.dir;
+        const res = await window.nexusDesktop.openPath(target);
+        if (res && res.ok === true) return { ok: true, path: res.path, kind: "folder" };
+      }
       try {
-        return await apiFetch<Record<string, unknown>>(`/api/projects/${proj.id}/open`, {
+        const res = await apiFetch<Record<string, unknown>>(`/api/projects/${proj.id}/open`, {
           method: "POST",
           // No path → open the project folder (never silently open index.html).
           body: JSON.stringify(rel ? { path: rel } : { folder: true })
         });
+        if (!res || res.ok !== true) throw new Error(String(res?.error ?? "Could not open the folder"));
+        return res;
       } catch (e) {
         if (typeof window !== "undefined" && window.nexusDesktop) {
           try {
@@ -1504,9 +1660,178 @@ export const ChatView = memo(function ChatView() {
   // Agent loop for desktop computer control: run the model, approve + execute any
   // tool call it makes, feed the result back, repeat (up to 6 steps).
   const runWithDesktopTools = useCallback(
-    async (history: IncomingMessage[], assistantId: string, regenerate: boolean) => {
-      let full = await runCompletion(history, assistantId, regenerate);
+    async (history: IncomingMessage[], assistantId: string, regenerate: boolean, editedUser = false) => {
       const lastUser = [...history].reverse().find((m) => m.role === "user");
+      const intent = lastUser ? detectConversationIntent(lastUser.content) : "other";
+      // Chat / meta questions are not work orders — don't attach or mutate a
+      // task record for them (a leftover "can you fix yourself?" task must not
+      // leak into the prompt and trigger a tool loop).
+      const workTurn = lastUser ? isActionableRequest(lastUser.content) : false;
+      if (lastUser && !workTurn && activeTaskRef.current) {
+        setTask(null);
+      }
+      const writeReply = (text: string) => {
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: text } : m)));
+      };
+
+      // Conversation intent routing: "verify it" / "continue" / cancel are
+      // resolved against persistent task memory instead of being sent to the
+      // model as unrelated new tasks (which caused verification loops).
+      if (intent === "verify") {
+        // Find the most recent relevant task (completed included) — same
+        // conversation only, so another chat's task is never reported here.
+        const task = activeTaskRef.current ?? (await latestTask(conversationIdRef.current));
+        if (!task) {
+          writeReply("I don't have a recent task to verify — tell me what you'd like me to open, build or check first.");
+          playSound("error");
+          return;
+        }
+        setTask(task);
+        const lines: string[] = [];
+        const done = task.completed ?? [];
+        const failed = task.errors ?? [];
+        if (done.length) lines.push(`**Succeeded** (${done.length}):\n${done.slice(-8).map((s) => `- ${s}`).join("\n")}`);
+        if (failed.length) lines.push(`**Failed / errors** (${failed.length}):\n${failed.slice(-4).map((s) => `- ${s}`).join("\n")}`);
+        if (task.lastSuccessfulAction) lines.push(`Last confirmed action: ${task.lastSuccessfulAction}`);
+        if (task.status === "completed") lines.push("**Status:** completed — all planned steps succeeded.");
+        else if (task.status === "failed") lines.push("**Status:** finished with errors.");
+        else if (task.remaining.length) lines.push(`**Still pending:** ${task.remaining.join(", ")}`);
+        if (task.currentApp) {
+          if (typeof window !== "undefined" && window.nexusDesktop) {
+            try {
+              const res = await window.nexusDesktop.invoke("list_windows", {});
+              const windows = Array.isArray(res.windows) ? (res.windows as { process?: string; title?: string }[]) : [];
+              const q = task.currentApp.toLowerCase().replace(/[^a-z0-9]/g, "");
+              const hit = windows.find((w) => {
+                const p = String(w.process ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+                const t = String(w.title ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+                return (q && (p.includes(q) || t.includes(q))) || (p && q.includes(p));
+              });
+              lines.push(
+                hit
+                  ? `**Live check:** ${task.currentApp} is running ("${hit.title || hit.process}").`
+                  : `**Live check:** no open window matching ${task.currentApp} was found right now.`
+              );
+            } catch {
+              lines.push("**Live check:** could not query open windows on this device.");
+            }
+          } else {
+            lines.push(`**Recorded app:** ${task.currentApp} (live window check needs the desktop app).`);
+          }
+        }
+        if (lines.length === 0) lines.push("The task record has no executed steps yet — nothing to verify.");
+        writeReply(`Verification for **${task.objective || task.originalRequest}**:\n\n${lines.join("\n\n")}`);
+        playSound("done");
+        return;
+      }
+
+      if (intent === "continue") {
+        const task = await latestActiveTask(conversationIdRef.current);
+        if (!task) {
+          writeReply("There's no unfinished task to continue right now — tell me what you'd like to do next.");
+          return;
+        }
+        if (task.status === "paused") {
+          task.status = "active";
+          await saveTask(task);
+        }
+        setTask(task);
+        rememberApp(task.currentApp || lastAppRef.current);
+        // If the unfinished task is a direct multi-action plan ("Open Discord
+        // and Chrome"), resume it through the task engine so only the
+        // unfinished steps run — never the completed ones again.
+        const resumeCalls = parseDirectDesktopCommands(
+          task.originalRequest,
+          projectInfoRef.current,
+          lastAppRef.current
+        ).filter((c) => isBuiltinTool(c.tool) || (desktopReady && controlMode) || c.tool === "open_path");
+        if (resumeCalls.length > 0) {
+          const controller = new AbortController();
+          taskAbortRef.current = controller;
+          setTaskRunning(true);
+          setTaskCurrentStep(task.nextPlannedAction || task.remaining[0] || null);
+          let results: import("@/lib/task-engine").TaskStepResult[] = [];
+          let cancelled = false;
+          let updated = task;
+          try {
+            const run = await runTask(updated, resumeCalls, {
+              signal: controller.signal,
+              save: async (t) => {
+                await saveTask(t);
+                setTask(t);
+              },
+              onStepStart: (_call, label) => setTaskCurrentStep(label),
+              execute: async (call) => {
+                const approved = await requestToolApproval(call);
+                if (!approved) {
+                  return { ok: false, denied: true, summary: `${describeToolCall(call)} — denied by you`, raw: { ok: false, denied: true } };
+                }
+                if (call.tool === "open_app" || call.tool === "install_app") rememberApp(call.args.name);
+                try {
+                  const parsed = await runDirectTool(call);
+                  return { ok: parsed.ok === true, summary: summarizeDesktopResult(call, parsed), raw: parsed };
+                } catch (e) {
+                  const msg = e instanceof Error ? e.message : String(e);
+                  return { ok: false, summary: `That didn't work: ${msg}`, raw: { ok: false, error: msg } };
+                }
+              }
+            });
+            updated = run.task;
+            results = run.results;
+            cancelled = run.cancelled;
+          } catch (e) {
+            updated.status = "failed";
+            updated.errors.push(e instanceof Error ? e.message : String(e));
+          } finally {
+            taskAbortRef.current = null;
+            setTaskRunning(false);
+            setTaskCurrentStep(null);
+          }
+          const saved = await saveTask(updated);
+          setTask(saved);
+          writeReply(
+            results.length
+              ? formatTaskOutcomes(saved, results, cancelled)
+              : `**${saved.objective || saved.originalRequest}** — could not resume (${saved.errors[saved.errors.length - 1] || "no steps"})`
+          );
+          playSound(saved.status === "failed" ? "error" : "done");
+          return;
+        }
+        // Fall through to the model with the task record injected as context.
+      } else if (intent === "cancel") {
+        const task = activeTaskRef.current ?? (await latestActiveTask(conversationIdRef.current));
+        if (task) {
+          task.status = "failed";
+          task.errors.push("Cancelled by the user.");
+          task.nextPlannedAction = "";
+          await saveTask(task);
+          setTask(task);
+          writeReply(`Cancelled: ${task.objective || task.originalRequest}`);
+        } else {
+          writeReply("Nothing is running to cancel.");
+        }
+        return;
+      } else if (intent === "greeting") {
+        // Never inject a stale task record into a casual greeting.
+        activeTaskRef.current = null;
+      }
+
+      // New actionable request → persist a task record before the model runs.
+      if (intent === "other" && lastUser && isActionableRequest(lastUser.content) && !regenerate) {
+        const existing = activeTaskRef.current;
+        if (!existing || existing.conversationId !== (conversationIdRef.current ?? "")) {
+          const created = createTaskRecord({
+            originalRequest: lastUser.content,
+            objective: lastUser.content,
+            conversationId: conversationIdRef.current,
+            projectId: projectIdRef.current
+          });
+          const saved = await saveTask(created);
+          setTask(saved);
+        }
+      }
+
+      let full = await runCompletion(history, assistantId, regenerate, editedUser);
       const projectDirect = lastUser
         ? parseDirectDesktopCommand(lastUser.content, projectInfoRef.current, lastAppRef.current)
         : null;
@@ -1604,7 +1929,10 @@ export const ChatView = memo(function ChatView() {
       let projectTouched = false;
       let toolSteps = 0;
       let continuations = 0;
+      let lastResultStatus: "done" | "error" | "denied" = "done";
+      const toolCallCounts = new Map<string, number>();
       for (;;) {
+        if (abortRef.current?.signal.aborted) break;
         const call = parseNexusToolCall(full);
         if (!call) {
           // The model stopped talking without calling a tool. If it announced
@@ -1612,9 +1940,14 @@ export const ChatView = memo(function ChatView() {
           // job is done without running a single tool this turn, keep the
           // agent loop going instead of ending mid-task.
           const taskScope = Boolean(projectIdRef.current) || (desktopReady && controlMode);
-          if (taskScope && continuations < MAX_CONTINUATIONS) {
+          // Only auto-continue when the user actually gave a task. Chat,
+          // meta questions ("can you fix yourself?") and clarifying questions
+          // must end the turn instead of launching tool loops.
+          const userAskedForWork = lastUser ? isActionableRequest(lastUser.content) : false;
+          if (taskScope && userAskedForWork && continuations < MAX_CONTINUATIONS) {
             const cleanText = stripToolBlocks(full ?? "");
-            const unfinished = looksUnfinished(cleanText);
+            const clarifying = looksLikeClarifyingQuestion(cleanText);
+            const unfinished = !clarifying && looksUnfinished(cleanText);
             const unverifiedDone = toolSteps === 0 && looksLikeCompletionClaim(cleanText);
             if (unfinished || unverifiedDone) {
               continuations++;
@@ -1644,6 +1977,32 @@ export const ChatView = memo(function ChatView() {
           break;
         }
         if (toolSteps >= MAX_STEPS) break;
+        // Loop protection: the same tool with identical args must not run forever.
+        const callKey = `${call.tool}:${JSON.stringify(call.args ?? {})}`;
+        const seenCount = (toolCallCounts.get(callKey) ?? 0) + 1;
+        toolCallCounts.set(callKey, seenCount);
+        if (seenCount > 3) {
+          const task = activeTaskRef.current;
+          if (task) {
+            task.errors.push(`Stopped repeated call: ${describeToolCall(call)}`);
+            task.nextPlannedAction = "Try a different approach";
+            const saved = await saveTask(task);
+            setTask(saved);
+          }
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === currentAssistantId
+                ? {
+                    ...m,
+                    content: `I stopped because ${describeToolCall(call)} kept repeating with the same input and wasn't making progress. ${
+                      task ? taskReport(task) : ""
+                    }`
+                  }
+                : m
+            )
+          );
+          break;
+        }
         toolSteps++;
         const builtinCall = isBuiltinTool(call.tool);
         // Opening the attached project's folder/files works on the web too — it
@@ -1723,6 +2082,32 @@ export const ChatView = memo(function ChatView() {
             // plain-text result
           }
         }
+        lastResultStatus = resultStatus;
+        // Persist progress on the task record after every step so context is
+        // never lost across turns, app restarts or server redeploys.
+        const taskNow = workTurn ? activeTaskRef.current : null;
+        if (taskNow) {
+          const stepLabel = describeToolInput(call) || describeToolCall(call);
+          if (resultStatus === "done") {
+            taskNow.completed.push(stepLabel);
+            taskNow.lastSuccessfulAction = stepLabel;
+            if (call.tool === "open_app" || call.tool === "install_app" || call.tool === "focus_app") {
+              const appName = call.args.name;
+              if (typeof appName === "string" && appName.trim()) taskNow.currentApp = appName.trim();
+            }
+            if (call.tool === "close_app" && taskNow.currentApp === String(call.args.name ?? "").trim()) {
+              taskNow.currentApp = "";
+            }
+          } else if (resultStatus === "error") {
+            taskNow.errors.push(`${stepLabel} failed: ${preview.slice(0, 200)}`);
+            taskNow.nextPlannedAction = `Fix or retry: ${stepLabel}`;
+          }
+          if (!taskNow.conversationId && conversationIdRef.current) {
+            taskNow.conversationId = conversationIdRef.current;
+          }
+          const savedTask = await saveTask(taskNow);
+          setTask(savedTask);
+        }
         const nextHistory: IncomingMessage[] = [
           ...convo,
           {
@@ -1758,6 +2143,29 @@ export const ChatView = memo(function ChatView() {
       if (projectIdRef.current && projectTouched && !/```(?:html|htm)\b/i.test(full ?? "")) {
         await attachProjectPreview(currentAssistantId);
       }
+
+      // Close out task memory: only mark completed when the turn ended with a
+      // real final answer (not an unfinished promise or a failed last tool).
+      const finalTask = workTurn ? activeTaskRef.current : null;
+      if (finalTask && finalTask.status === "active") {
+        const cleanFinal = stripToolBlocks(full ?? "").trim();
+        const unfinished = !cleanFinal || looksUnfinished(cleanFinal);
+        if (!unfinished && lastResultStatus !== "error") {
+          finalTask.status = "completed";
+          finalTask.nextPlannedAction = "";
+          finalTask.remaining = [];
+        } else {
+          finalTask.status = toolSteps > 0 ? "paused" : "active";
+          if (unfinished) {
+            finalTask.nextPlannedAction = finalTask.nextPlannedAction || "Continue from the next unfinished step";
+          }
+        }
+        if (!finalTask.conversationId && conversationIdRef.current) {
+          finalTask.conversationId = conversationIdRef.current;
+        }
+        const savedFinal = await saveTask(finalTask);
+        setTask(savedFinal);
+      }
     },
     [
       runCompletion,
@@ -1770,6 +2178,7 @@ export const ChatView = memo(function ChatView() {
       attachMediaToAssistant,
       attachProjectPreview,
       rememberApp,
+      setTask,
       modelId,
       currentModel
     ]
@@ -1934,7 +2343,8 @@ export const ChatView = memo(function ChatView() {
       id: crypto.randomUUID(),
       role: "user",
       content,
-      images: images.length ? images : undefined
+      images: images.length ? images : undefined,
+      createdAt: new Date().toISOString()
     };
     const assistantId = crypto.randomUUID();
     const assistantMsg: ChatMessage = {
@@ -1943,10 +2353,18 @@ export const ChatView = memo(function ChatView() {
       content: "",
       model_id: modelId,
       provider: currentModel?.provider,
-      turnStartedAt: Date.now()
+      turnStartedAt: Date.now(),
+      createdAt: new Date().toISOString()
     };
 
-    const history = [...messages, userMsg];
+    // Media images (screenshots, generated previews) must reach the model as
+    // real image content — merge media.images into images for the request.
+    const history = [...messages, userMsg].map((m) => {
+      if (!m.images?.length && m.media?.images?.length) {
+        return { ...m, images: m.media.images };
+      }
+      return m;
+    });
     pinnedRef.current = true;
     playSound("send");
     setShowScrollBtn(false);
@@ -1958,10 +2376,97 @@ export const ChatView = memo(function ChatView() {
     // Direct commands ("open google", "take a screenshot", "run ...", and project
     // asks like "open the file" / "open the folder") run locally without asking a
     // model that might refuse or just describe the action.
-    const directCandidate =
-      images.length === 0 && attachments.length === 0
-        ? parseDirectDesktopCommand(rawInput, projectInfoRef.current, lastAppRef.current)
-        : null;
+    const canDirect = images.length === 0 && attachments.length === 0;
+    const directCalls = canDirect
+      ? parseDirectDesktopCommands(rawInput, projectInfoRef.current, lastAppRef.current).filter(
+          (c) =>
+            isBuiltinTool(c.tool) ||
+            (desktopReady && controlMode) ||
+            c.tool === "open_path"
+        )
+      : [];
+
+    // Multi-action request ("Open Discord and Chrome") — run it through the
+    // autonomous task engine: plan → execute step → verify → update task
+    // memory → next step, with live progress, cancel and resume.
+    if (directCalls.length >= 2) {
+      const updateAssistant = (patch: Partial<ChatMessage>) => {
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m)));
+      };
+      const directStarted = assistantMsg.turnStartedAt ?? Date.now();
+      updateAssistant({ content: "Working on it…" });
+      const created = createTaskRecord({
+        originalRequest: rawInput.trim(),
+        objective: rawInput.trim(),
+        conversationId: conversationIdRef.current,
+        projectId: projectIdRef.current,
+        remaining: planSteps(directCalls)
+      });
+      let task = await saveTask(created);
+      setTask(task);
+      refreshTaskHistory();
+      const controller = new AbortController();
+      taskAbortRef.current = controller;
+      setTaskRunning(true);
+      setTaskCurrentStep(planSteps(directCalls)[0] ?? null);
+      let results: import("@/lib/task-engine").TaskStepResult[] = [];
+      let cancelled = false;
+      try {
+        const run = await runTask(task, directCalls, {
+          signal: controller.signal,
+          save: async (t) => {
+            await saveTask(t);
+            setTask(t);
+          },
+          onStepStart: (call, label) => {
+            setTaskCurrentStep(label);
+            updateAssistant({ content: `Working on it… (${label})` });
+          },
+          execute: async (call) => {
+            const approved = await requestToolApproval(call);
+            if (!approved) {
+              return { ok: false, denied: true, summary: `${describeToolCall(call)} — denied by you`, raw: { ok: false, denied: true } };
+            }
+            if (call.tool === "open_app" || call.tool === "install_app") {
+              rememberApp(call.args.name);
+            }
+            try {
+              const parsed = await runDirectTool(call);
+              return {
+                ok: parsed.ok === true,
+                summary: summarizeDesktopResult(call, parsed),
+                raw: parsed
+              };
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              return { ok: false, summary: `That didn't work: ${msg}`, raw: { ok: false, error: msg } };
+            }
+          }
+        });
+        task = run.task;
+        results = run.results;
+        cancelled = run.cancelled;
+      } catch (e) {
+        task.errors.push(e instanceof Error ? e.message : String(e));
+        task.status = "failed";
+      } finally {
+        taskAbortRef.current = null;
+        setTaskRunning(false);
+        setTaskCurrentStep(null);
+      }
+      task.remaining = task.remaining.filter((s) => !task.completed.includes(s));
+      const savedFinal = await saveTask(task);
+      setTask(savedFinal);
+      const report = results.length
+        ? formatTaskOutcomes(savedFinal, results, cancelled)
+        : `**${savedFinal.objective || savedFinal.originalRequest}** — ${savedFinal.errors[savedFinal.errors.length - 1] || "did not run"}`;
+      updateAssistant({ content: report, turnMs: Date.now() - directStarted });
+      playSound(savedFinal.status === "failed" ? "error" : "done");
+      if (voiceChatRef.current) speakAssistant(report);
+      return;
+    }
+
+    const directCandidate = directCalls.length === 1 ? directCalls[0] : null;
     const direct =
       directCandidate &&
       (isBuiltinTool(directCandidate.tool) ||
@@ -1975,8 +2480,25 @@ export const ChatView = memo(function ChatView() {
       };
       const directStarted = assistantMsg.turnStartedAt ?? Date.now();
       updateAssistant({ content: "Working on it…" });
+      const stepLabel = planSteps([direct])[0] ?? describeToolCall(direct);
+      const singleTask = await saveTask(
+        createTaskRecord({
+          originalRequest: rawInput.trim(),
+          objective: rawInput.trim(),
+          conversationId: conversationIdRef.current,
+          projectId: projectIdRef.current,
+          remaining: [stepLabel]
+        })
+      );
+      setTask(singleTask);
+      setTaskCurrentStep(stepLabel);
       const approved = await requestToolApproval(direct);
       if (!approved) {
+        singleTask.status = "failed";
+        singleTask.errors.push(`${stepLabel} — denied by you`);
+        const deniedTask = await saveTask(singleTask);
+        setTask(deniedTask);
+        setTaskCurrentStep(null);
         updateAssistant({ content: "Okay — I didn't run that action.", turnMs: Date.now() - directStarted });
         if (voiceChatRef.current) speakAssistant("Okay, I didn't run that action.");
         return;
@@ -1987,6 +2509,22 @@ export const ChatView = memo(function ChatView() {
           rememberApp(direct.args.name);
         }
         const parsed = await runDirectTool(direct);
+        if (parsed.ok === true) {
+          singleTask.completed.push(stepLabel);
+          singleTask.remaining = singleTask.remaining.filter((s) => s !== stepLabel);
+          singleTask.lastSuccessfulAction = stepLabel;
+          if ((direct.tool === "open_app" || direct.tool === "install_app" || direct.tool === "focus_app") && typeof direct.args.name === "string") {
+            singleTask.currentApp = direct.args.name.trim();
+          }
+          singleTask.status = "completed";
+          singleTask.nextPlannedAction = "";
+        } else {
+          singleTask.status = "failed";
+          singleTask.errors.push(`${stepLabel} failed: ${String(parsed.error ?? "unknown error")}`);
+          singleTask.nextPlannedAction = `Retry: ${stepLabel}`;
+        }
+        setTask(await saveTask(singleTask));
+        setTaskCurrentStep(null);
         if (direct.tool === "screenshot" && parsed.ok === true && typeof parsed.dataUrl === "string") {
           replyText = "Captured your screen.";
           updateAssistant({
@@ -2009,6 +2547,11 @@ export const ChatView = memo(function ChatView() {
         playSound(parsed.ok === true ? "done" : "error");
       } catch (e) {
         replyText = `That didn't work: ${e instanceof Error ? e.message : String(e)}`;
+        singleTask.status = "failed";
+        singleTask.errors.push(`${stepLabel} failed: ${e instanceof Error ? e.message : String(e)}`);
+        singleTask.nextPlannedAction = `Retry: ${stepLabel}`;
+        setTask(await saveTask(singleTask));
+        setTaskCurrentStep(null);
         updateAssistant({ content: replyText, turnMs: Date.now() - directStarted });
         playSound("error");
       }
@@ -2028,7 +2571,87 @@ export const ChatView = memo(function ChatView() {
   const stop = () => {
     abortRef.current?.abort();
     mediaAbortRef.current?.abort();
+    taskAbortRef.current?.abort();
   };
+
+  // Resume an unfinished task from persistent memory through the task engine.
+  const resumeTask = useCallback(
+    async (task: PersistentTask) => {
+      if (busy) return;
+      const calls = parseDirectDesktopCommands(task.originalRequest, projectInfoRef.current, lastAppRef.current).filter(
+        (c) => isBuiltinTool(c.tool) || (desktopReady && controlMode) || c.tool === "open_path"
+      );
+      if (calls.length === 0) {
+        setInput(task.originalRequest);
+        return;
+      }
+      const assistantId = crypto.randomUUID();
+      const assistantMsg: ChatMessage = {
+        id: assistantId,
+        role: "assistant",
+        content: "Resuming…",
+        model_id: modelId,
+        provider: currentModel?.provider,
+        turnStartedAt: Date.now()
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+      setTask(task);
+      const controller = new AbortController();
+      taskAbortRef.current = controller;
+      setTaskRunning(true);
+      setTaskCurrentStep(task.nextPlannedAction || task.remaining[0] || null);
+      let results: import("@/lib/task-engine").TaskStepResult[] = [];
+      let cancelled = false;
+      let updated = task;
+      try {
+        const run = await runTask(updated, calls, {
+          signal: controller.signal,
+          save: async (t) => {
+            await saveTask(t);
+            setTask(t);
+          },
+          onStepStart: (_call, label) => setTaskCurrentStep(label),
+          execute: async (call) => {
+            const approved = await requestToolApproval(call);
+            if (!approved) {
+              return { ok: false, denied: true, summary: `${describeToolCall(call)} — denied by you`, raw: { ok: false, denied: true } };
+            }
+            if (call.tool === "open_app" || call.tool === "install_app") rememberApp(call.args.name);
+            try {
+              const parsed = await runDirectTool(call);
+              return { ok: parsed.ok === true, summary: summarizeDesktopResult(call, parsed), raw: parsed };
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              return { ok: false, summary: `That didn't work: ${msg}`, raw: { ok: false, error: msg } };
+            }
+          }
+        });
+        updated = run.task;
+        results = run.results;
+        cancelled = run.cancelled;
+      } catch (e) {
+        updated.status = "failed";
+        updated.errors.push(e instanceof Error ? e.message : String(e));
+      } finally {
+        taskAbortRef.current = null;
+        setTaskRunning(false);
+        setTaskCurrentStep(null);
+      }
+      const saved = await saveTask(updated);
+      setTask(saved);
+      const report = results.length
+        ? formatTaskOutcomes(saved, results, cancelled)
+        : `**${saved.objective || saved.originalRequest}** — could not resume (${saved.errors[saved.errors.length - 1] || "no steps"})`;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId ? { ...m, content: report, turnMs: Date.now() - (assistantMsg.turnStartedAt ?? Date.now()) } : m
+        )
+      );
+      playSound(saved.status === "failed" ? "error" : "done");
+      if (voiceChatRef.current) speakAssistant(report);
+    },
+    [busy, desktopReady, controlMode, modelId, currentModel, requestToolApproval, runDirectTool, rememberApp, setTask]
+  );
 
   const regenerate = async () => {
     if (busy) return;
@@ -2078,6 +2701,109 @@ export const ChatView = memo(function ChatView() {
       setAgentBusy(false);
       stampTurnEnd();
     }
+  };
+
+  // Edit-and-resend: only the latest user turn can be edited (the server swaps
+  // the stored user message and replaces its reply, so no stale tail remains).
+  const editAndResend = async (messageId: string, nextText: string) => {
+    if (busy) return;
+    const trimmed = nextText.trim();
+    if (!trimmed) return;
+    const idx = messages.findIndex((m) => m.id === messageId);
+    if (idx === -1) return;
+    const history = [
+      ...messages.slice(0, idx),
+      { ...messages[idx], content: trimmed, createdAt: new Date().toISOString() }
+    ];
+    const assistantId = crypto.randomUUID();
+    setEditingId(null);
+    setError(null);
+    pinnedRef.current = true;
+    setMessages([
+      ...history,
+      {
+        id: assistantId,
+        role: "assistant",
+        content: "",
+        model_id: modelId,
+        provider: currentModel?.provider,
+        turnStartedAt: Date.now(),
+        createdAt: new Date().toISOString()
+      }
+    ]);
+    setAgentBusy(true);
+    try {
+      await runWithDesktopTools(toIncoming(history), assistantId, true, true);
+    } finally {
+      setAgentBusy(false);
+      stampTurnEnd();
+    }
+  };
+
+  const renameConversation = async () => {
+    const id = conversationId;
+    const next = renameDraft.trim().slice(0, 120);
+    setRenamingConvo(false);
+    if (!id || !next || next === convoTitle) return;
+    const previous = convoTitle;
+    setConvoTitle(next);
+    try {
+      const res = await fetch(`/api/conversations/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: next })
+      });
+      if (!res.ok) throw new Error("rename failed");
+      notifyConversationsChanged();
+    } catch {
+      setConvoTitle(previous);
+      setError("Could not rename this conversation.");
+    }
+  };
+
+  const archiveConversation = async () => {
+    const id = conversationId;
+    setConvMenuOpen(false);
+    if (!id) return;
+    try {
+      const res = await fetch(`/api/conversations/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: true })
+      });
+      if (!res.ok) throw new Error("archive failed");
+      notifyConversationsChanged();
+      router.push("/chat");
+    } catch {
+      setError("Could not archive this conversation.");
+    }
+  };
+
+  const exportConversation = () => {
+    setConvMenuOpen(false);
+    const title = convoTitle || "nexus-chat";
+    const lines: string[] = [`# ${title}`, ""];
+    for (const m of messages) {
+      const text = m.role === "assistant" ? stripToolBlocks(m.content) : m.content;
+      if (!text.trim() && !(m.media?.images?.length)) continue;
+      lines.push(m.role === "user" ? "## You" : `## ${m.model_id || "Nexus AI"}`);
+      if (text.trim()) lines.push(text.trim());
+      for (const src of m.media?.images ?? []) {
+        if (src.startsWith("data:")) lines.push(`\n[generated image omitted from markdown export]`);
+      }
+      lines.push("");
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${title.replace(/[^\w-]+/g, "-").slice(0, 60) || "nexus-chat"}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setExportedNote(true);
+    setTimeout(() => setExportedNote(false), 2000);
   };
 
   const changeModel = (next: string) => {
@@ -2751,6 +3477,13 @@ export const ChatView = memo(function ChatView() {
     return null;
   }, [messages]);
 
+  const lastUserId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user" && !messages[i].tool) return messages[i].id;
+    }
+    return null;
+  }, [messages]);
+
   // Collapse consecutive tool results into one "Thinking → Working → Done" card,
   // hiding the tool-only assistant replies and folding the empty placeholder that
   // follows a tool step into the card's Working state.
@@ -2878,19 +3611,30 @@ export const ChatView = memo(function ChatView() {
         </div>
         <div className="flex items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
-            <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#9b6cff] via-[#7c3aed] to-[#5b21b6] text-white shadow-[0_0_22px_-6px_rgba(139,92,246,0.85)]">
-              <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4">
-                <path
-                  d="M5.5 18V6l6.5 7 6.5-7v12"
-                  stroke="currentColor"
-                  strokeWidth="2.4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </span>
             <div className="hidden min-w-0 sm:block">
-              <p className="truncate font-display text-sm font-semibold tracking-tight">Nexus Chat</p>
+              {renamingConvo ? (
+                <input
+                  autoFocus
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={() => void renameConversation()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void renameConversation();
+                    } else if (e.key === "Escape") {
+                      setRenamingConvo(false);
+                    }
+                  }}
+                  maxLength={120}
+                  aria-label="Conversation title"
+                  className="w-56 rounded-lg border border-violet-500/50 bg-ink-950/70 px-2 py-0.5 font-display text-sm font-semibold tracking-tight outline-none"
+                />
+              ) : (
+                <p className="truncate font-display text-sm font-semibold tracking-tight">
+                  {convoTitle || "Nexus Chat"}
+                </p>
+              )}
               <p className="flex items-center gap-1.5 truncate text-[11px] text-muted">
                 <span
                   className={cn(
@@ -3081,10 +3825,89 @@ export const ChatView = memo(function ChatView() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <button type="button" onClick={newChat} disabled={busy} className="btn-secondary px-3 py-2 text-xs">
-              <MessageSquarePlus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">New chat</span>
+            <button
+              type="button"
+              onClick={() => {
+                refreshTaskHistory();
+                setWorkPanelOpen((v) => !v);
+              }}
+              className={cn(
+                "btn-secondary px-3 py-2 text-xs",
+                workPanelOpen && "border-violet-500/50 bg-violet-600/15 text-violet-100"
+              )}
+              title="Work panel — current task, plan, project files and history"
+              aria-pressed={workPanelOpen}
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Work panel</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                refreshTaskHistory();
+                setTaskHistoryOpen((v) => !v);
+              }}
+              className="btn-secondary px-3 py-2 text-xs"
+              title="Task history"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Tasks</span>
+            </button>
+            {conversationId && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setConvMenuOpen((v) => !v)}
+                  className="btn-secondary px-3 py-2 text-xs"
+                  aria-label="Conversation options"
+                  aria-haspopup="menu"
+                  aria-expanded={convMenuOpen}
+                  title="Conversation options"
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </button>
+                {convMenuOpen && (
+                  <>
+                    <button
+                      type="button"
+                      className="fixed inset-0 z-30 cursor-default"
+                      aria-label="Close conversation menu"
+                      onClick={() => setConvMenuOpen(false)}
+                    />
+                    <div className="origin-pop absolute right-0 top-full z-40 mt-2 w-48 rounded-xl border border-ink-700 bg-ink-900 p-1 shadow-2xl" role="menu">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setRenameDraft(convoTitle);
+                          setRenamingConvo(true);
+                          setConvMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-muted transition hover:bg-ink-800 hover:text-fg"
+                      >
+                        <Pencil className="h-3.5 w-3.5" /> Rename
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={exportConversation}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-muted transition hover:bg-ink-800 hover:text-fg"
+                      >
+                        <FileText className="h-3.5 w-3.5" /> Export as Markdown
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void archiveConversation()}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-muted transition hover:bg-ink-800 hover:text-fg"
+                      >
+                        <Archive className="h-3.5 w-3.5" /> Archive chat
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -3133,7 +3956,6 @@ export const ChatView = memo(function ChatView() {
                       className="card-expand list-enter group relative overflow-hidden rounded-2xl border border-ink-700/70 bg-ink-850/60 px-4 py-3.5 text-left text-sm text-muted backdrop-blur transition hover:border-violet-500/40 hover:text-fg"
                       style={{ animationDelay: `${i * 55}ms` }}
                     >
-                      <span className="pointer-events-none absolute -right-10 -top-10 h-28 w-28 rounded-full bg-violet-600/10 blur-2xl transition-all duration-500 group-hover:scale-150 group-hover:bg-violet-500/30" />
                       <span className="relative z-10 flex items-center gap-2.5">
                         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-violet-500/25 bg-violet-600/15 text-[11px] font-semibold text-violet-200 transition group-hover:rotate-[-8deg] group-hover:scale-110">
                           {i + 1}
@@ -3159,22 +3981,70 @@ export const ChatView = memo(function ChatView() {
                   return (
                   <li key={m.id} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
                     {m.role === "user" ? (
-                      <div className="max-w-[85%] rounded-2xl rounded-br-md border border-violet-500/25 bg-violet-600/15 px-4 py-3">
-                        {m.images && m.images.length > 0 && (
-                          <div className="mb-2 flex flex-wrap gap-2">
-                            {m.images.map((src, i) => (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img
-                                key={i}
-                                src={src}
-                                alt="Attached image"
-                                className="max-h-48 rounded-lg border border-ink-700 object-cover"
-                              />
-                            ))}
+                      editingId === m.id ? (
+                        <div className="w-full max-w-[92%] rounded-2xl rounded-br-md border border-violet-500/40 bg-violet-600/15 p-3">
+                          <textarea
+                            autoFocus
+                            value={editDraft}
+                            onChange={(e) => setEditDraft(e.target.value)}
+                            rows={Math.min(10, Math.max(2, editDraft.split("\n").length))}
+                            aria-label="Edit message"
+                            className="w-full resize-none rounded-xl border border-ink-700 bg-ink-950/70 px-3 py-2 text-[15px] leading-7 text-fg outline-none focus:border-violet-500/60"
+                          />
+                          <div className="mt-2 flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingId(null)}
+                              className="btn-ghost px-3 py-1.5 text-xs"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void editAndResend(m.id, editDraft)}
+                              disabled={busy || !editDraft.trim()}
+                              className="btn-primary px-3 py-1.5 text-xs"
+                            >
+                              Save &amp; resend
+                            </button>
                           </div>
-                        )}
-                        <p className="whitespace-pre-wrap break-words text-[15px] leading-7">{m.content}</p>
-                      </div>
+                        </div>
+                      ) : (
+                        <div className="flex max-w-[85%] flex-col items-end">
+                          <div className="rounded-2xl rounded-br-md border border-violet-500/25 bg-violet-600/15 px-4 py-3">
+                            {m.images && m.images.length > 0 && (
+                              <div className="mb-2 flex flex-wrap gap-2">
+                                {m.images.map((src, i) => (
+                                  // eslint-disable-next-line @next/next/no-img-element
+                                  <img
+                                    key={i}
+                                    src={src}
+                                    alt="Attached image"
+                                    className="max-h-48 rounded-lg border border-ink-700 object-cover"
+                                  />
+                                ))}
+                              </div>
+                            )}
+                            <p className="whitespace-pre-wrap break-words text-[15px] leading-7">{m.content}</p>
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-muted/50">
+                            {formatMsgTime(m.createdAt) && <span>{formatMsgTime(m.createdAt)}</span>}
+                            {m.id === lastUserId && !busy && !m.tool && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditDraft(m.content);
+                                  setEditingId(m.id);
+                                }}
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-ink-800 hover:text-fg"
+                                title="Edit and resend"
+                              >
+                                <Pencil className="h-3 w-3" /> Edit
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )
                     ) : (
                       <div className="w-full">
                         <div className="mb-1 flex items-center gap-2 text-[11.5px] text-muted">
@@ -3193,16 +4063,10 @@ export const ChatView = memo(function ChatView() {
                                 ? models.find((x) => x.id === m.model_id)?.name ?? m.model_id
                                 : "Assistant"}
                           </span>
+                          {formatMsgTime(m.createdAt) && (
+                            <span className="text-[10.5px] text-muted/50">{formatMsgTime(m.createdAt)}</span>
+                          )}
                         </div>
-
-                        {(m.reasoning || (m.reasoningStartedAt && busy && m.id === lastAssistantId)) && (
-                          <ThoughtBlock
-                            text={m.reasoning ?? ""}
-                            ms={m.reasoningMs}
-                            startedAt={m.reasoningStartedAt}
-                            live={Boolean(busy && m.id === lastAssistantId && !shown)}
-                          />
-                        )}
 
                         {m.media && m.media.images.length > 0 ? (
                           <div className="rounded-2xl rounded-tl-md border border-ink-700/70 bg-ink-850/70 px-4 py-3.5">
@@ -3370,16 +4234,27 @@ export const ChatView = memo(function ChatView() {
                               />
                             </button>
                             {m.id === lastAssistantId && (
-                              <button
-                                type="button"
-                                onClick={() => void regenerate()}
-                                disabled={busy}
-                                className="chat-action"
-                                title="Regenerate reply"
-                              >
-                                <RefreshCw className="h-3.5 w-3.5" />
-                                <span>Regenerate</span>
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void regenerate()}
+                                  disabled={busy}
+                                  className="chat-action"
+                                  title="Regenerate reply"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  <span>Regenerate</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void send("Continue exactly where you stopped. Do not repeat anything already written.")}
+                                  disabled={busy || !modelId}
+                                  className="chat-action"
+                                  title="Ask the model to continue its reply"
+                                >
+                                  <span>Continue</span>
+                                </button>
+                              </>
                             )}
                           </div>
                         )}
@@ -3458,13 +4333,43 @@ export const ChatView = memo(function ChatView() {
             </div>
           )}
 
+          {(currentTask || unfinishedTask) && (
+            <TaskProgress
+              task={taskRunning ? currentTask : currentTask ?? unfinishedTask}
+              currentStep={taskCurrentStep}
+              running={taskRunning}
+              onCancel={stop}
+              onResume={(t) => void resumeTask(t)}
+            />
+          )}
+
+          {taskHistoryOpen && (
+            <TaskHistory
+              tasks={taskHistory}
+              onResume={(t) => {
+                setTaskHistoryOpen(false);
+                void resumeTask(t);
+              }}
+              onClose={() => setTaskHistoryOpen(false)}
+            />
+          )}
+
           {error && (
             <div
               key={error}
               role="alert"
               className="shake-x mb-3 flex items-start justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-200"
             >
-              <span>{error}</span>
+              <span className="flex-1">{error}</span>
+              {messages.some((m) => m.role === "user") && !busy && (
+                <button
+                  type="button"
+                  onClick={() => void regenerate()}
+                  className="shrink-0 rounded-lg border border-red-400/30 px-2.5 py-1 text-xs font-medium text-red-100 transition hover:bg-red-500/20"
+                >
+                  Retry
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setError(null)}
@@ -3524,18 +4429,7 @@ export const ChatView = memo(function ChatView() {
           )}
 
           {/* Command deck composer — top toolbar / input / bottom action bar */}
-          <ElectricBorder
-            borderRadius={26}
-            chaos={0.35}
-            spread={0.35}
-            thickness={1.2}
-            strands={3}
-            glow={0.4}
-            intensity={0.8}
-            flicker={0.4}
-            interactive
-          >
-          <div className="composer-deck overflow-hidden rounded-[26px] border border-ink-700/80 bg-ink-850/90 shadow-[0_24px_60px_-28px_rgba(0,0,0,0.9)] backdrop-blur-xl transition-shadow duration-300 focus-within:border-violet-500/50 focus-within:shadow-[0_24px_70px_-24px_rgba(139,92,246,0.55)]">
+          <div className="composer-deck overflow-hidden rounded-[26px] border border-ink-700/80 bg-ink-850/90 transition-colors duration-200 focus-within:border-violet-500/50">
             {/* Top toolbar: mode, model, reasoning depth, attach + mic */}
             <div className="flex flex-wrap items-center gap-1.5 border-b border-ink-700/50 px-3 py-2">
                 <ModelPicker
@@ -3711,70 +4605,14 @@ export const ChatView = memo(function ChatView() {
             <div className="flex flex-wrap items-center gap-1.5 border-t border-ink-700/50 bg-ink-950/30 px-3 py-2">
               <div className="flex-1" />
 
-              {/* Auto + refresh joined pill */}
-              <div className="inline-flex items-center overflow-hidden rounded-xl border border-ink-700 bg-ink-900/60">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !autoContinue;
-                    setAutoContinue(next);
-                    writeBool("nexus-auto-continue", next);
-                  }}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium transition",
-                    autoContinue ? "text-emerald-300" : "text-muted hover:text-fg"
-                  )}
-                  title="Automatically continue replies that hit the output limit"
-                >
-                  <span className={cn("h-1.5 w-1.5 rounded-full", autoContinue ? "bg-emerald-400" : "bg-muted")} />
-                  Auto
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void regenerate()}
-                  disabled={busy || messages.length === 0}
-                  className="border-l border-ink-700 p-1.5 text-muted transition hover:bg-ink-800 hover:text-fg disabled:opacity-40"
-                  aria-label="Regenerate last reply"
-                  title="Regenerate last reply"
-                >
-                  <RotateCw className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !autoJb;
-                  setAutoJb(next);
-                  writeBool("nexus-auto-jb", next);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-ink-700 bg-ink-900/60 px-2.5 py-1.5 text-[11px] font-medium text-fg transition hover:border-emerald-500/40"
-                title="Auto JB: steer models past refusals automatically"
-              >
-                Auto JB
-                <span
-                  className={cn(
-                    "relative inline-flex h-4 w-7 items-center rounded-full transition",
-                    autoJb ? "bg-emerald-500" : "bg-ink-600"
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "t-squash absolute h-3 w-3 rounded-full bg-white shadow transition-transform",
-                      autoJb ? "translate-x-3.5" : "translate-x-0.5"
-                    )}
-                  />
-                </span>
-              </button>
-
               <button
                 type="button"
                 onClick={() => setJbOpen(true)}
-                className="rounded-xl border border-ink-700 bg-ink-900/60 p-1.5 text-muted transition hover:border-emerald-500/40 hover:text-fg"
-                aria-label="Edit Auto JB instructions"
-                title="Auto JB Instructions"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-ink-700 bg-ink-900/60 px-2.5 py-1.5 text-[11px] font-medium text-muted transition hover:border-violet-500/40 hover:text-fg"
+                title="Auto JB instructions — live instructions sent with every request"
               >
                 <Pencil className="h-3.5 w-3.5" />
+                Auto JB
               </button>
 
               {busy ? (
@@ -3805,13 +4643,208 @@ export const ChatView = memo(function ChatView() {
               )}
             </div>
           </div>
-          </ElectricBorder>
 
           <p className="mt-2 px-1 text-center text-[11px] text-muted/60">
             Nexus AI can make mistakes. Check important information. Enter to send · Shift+Enter for a new line.
           </p>
         </div>
       </div>
+
+      {/* Work panel — dedicated agent workspace drawer: task plan, verification, project files, history */}
+      {workPanelOpen && (
+        <aside
+          className="absolute inset-y-0 right-0 z-30 flex w-full max-w-[360px] flex-col border-l border-ink-700/70 bg-ink-950/95 shadow-2xl backdrop-blur-xl animate-fade-in"
+          aria-label="Work panel"
+        >
+          <div className="flex items-center justify-between border-b border-ink-700/60 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <PanelRight className="h-4 w-4 text-violet-300" />
+              <div>
+                <p className="text-sm font-semibold text-fg">Work panel</p>
+                <p className="text-[11px] text-muted">
+                  {mode === "build" ? "Work mode — plans, runs tools, verifies" : "Chat mode — switch to Work to run multi-step tasks"}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWorkPanelOpen(false)}
+              className="rounded-lg p-1.5 text-muted transition hover:bg-ink-800 hover:text-fg"
+              aria-label="Close work panel"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+            {/* Current / unfinished task */}
+            {(() => {
+              const task = taskRunning ? currentTask : currentTask ?? unfinishedTask;
+              if (!task) {
+                return (
+                  <section className="rounded-xl border border-dashed border-ink-700/70 p-3 text-[12px] text-muted">
+                    No active task. Ask Nexus to build, fix, open or check something and its plan, tool steps and verification will appear here.
+                  </section>
+                );
+              }
+              const done = task.completed ?? [];
+              const remaining = task.remaining ?? [];
+              const errors = task.errors ?? [];
+              const report = (() => {
+                try {
+                  return taskReport(task);
+                } catch {
+                  return "";
+                }
+              })();
+              return (
+                <section className="rounded-xl border border-ink-700/70 bg-ink-900/70 p-3">
+                  <div className="flex items-center gap-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">Current task</p>
+                    {taskRunning && <Spinner className="h-3 w-3 text-violet-300" />}
+                  </div>
+                  <p className="mt-1.5 text-[13px] font-medium text-fg">{task.objective || task.originalRequest}</p>
+                  <p className="mt-0.5 text-[11px] text-muted">
+                    {taskRunning ? "Working" : task.status} · {done.length} done
+                    {remaining.length ? ` · ${remaining.length} remaining` : ""}
+                  </p>
+                  {done.length > 0 && (
+                    <div className="mt-3 space-y-1">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/80">Completed actions</p>
+                      {done.map((s, i) => (
+                        <p key={`done-${i}`} className="flex items-start gap-1.5 text-[11.5px] text-emerald-200/85">
+                          <Check className="mt-0.5 h-3 w-3 shrink-0" />
+                          <span className="min-w-0 break-words">{s}</span>
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {(taskRunning ? task.nextPlannedAction || taskCurrentStep || remaining.join(", ") : remaining.join(", ")) && (
+                    <div className="mt-3 space-y-1">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-muted/60">Pending actions</p>
+                      {(taskRunning && (taskCurrentStep || task.nextPlannedAction)
+                        ? [taskCurrentStep || task.nextPlannedAction || "", ...remaining]
+                        : remaining
+                      )
+                        .filter(Boolean)
+                        .map((s, i) => (
+                          <p key={`rem-${i}`} className="text-[11.5px] text-muted">
+                            • {s}
+                          </p>
+                        ))}
+                    </div>
+                  )}
+                  {errors.length > 0 && (
+                    <div className="mt-3 space-y-1">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-red-300/80">Errors</p>
+                      {errors.map((e, i) => (
+                        <p key={`err-${i}`} className="text-[11.5px] text-red-300/90">
+                          ✕ {e}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {report && !taskRunning && (
+                    <p className="mt-3 whitespace-pre-wrap rounded-lg border border-ink-700/60 bg-ink-950/60 p-2 text-[11px] text-muted">
+                      {report}
+                    </p>
+                  )}
+                  {!taskRunning && (task.status === "active" || task.status === "paused" || task.status === "failed") && remaining.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void resumeTask(task)}
+                      className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-600/20 px-2.5 py-1 text-[11px] font-medium text-violet-100 transition hover:bg-violet-600/30"
+                    >
+                      <RotateCcw className="h-3 w-3" /> Resume task
+                    </button>
+                  )}
+                </section>
+              );
+            })()}
+
+            {/* Project context */}
+            <section className="rounded-xl border border-ink-700/70 bg-ink-900/70 p-3">
+              <div className="flex items-center justify-between">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">Workspace files</p>
+                <Link
+                  href="/projects"
+                  className="text-[11px] font-medium text-violet-300 hover:text-violet-200"
+                >
+                  Manage projects
+                </Link>
+              </div>
+              {projectId ? (
+                <>
+                  <p className="mt-1.5 text-[12.5px] font-medium text-fg">
+                    {projects.find((p) => p.id === projectId)?.name ?? projectNameRef.current ?? "Project"}
+                  </p>
+                  {projectFiles.length === 0 ? (
+                    <p className="mt-1 text-[11px] text-muted">No files saved in this project yet.</p>
+                  ) : (
+                    <ul className="mt-2 space-y-0.5">
+                      {projectFiles.slice(0, 40).map((f) => (
+                        <li key={f}>
+                          <button
+                            type="button"
+                            onClick={() => void openProjectTarget(f)}
+                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[11.5px] text-muted transition hover:bg-ink-800 hover:text-fg"
+                            title="Open file"
+                          >
+                            <FileCode2 className="h-3 w-3 shrink-0 text-violet-400" />
+                            <span className="min-w-0 flex-1 truncate">{f}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void openProjectTarget(null)}
+                    className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-ink-700 px-2.5 py-1 text-[11px] font-medium text-muted transition hover:border-violet-500/40 hover:text-fg"
+                  >
+                    <FolderOpen className="h-3 w-3" /> Open project folder
+                  </button>
+                </>
+              ) : (
+                <p className="mt-1.5 text-[11.5px] text-muted">
+                  No project attached to this chat. Use the Project file button in the composer to attach one.
+                </p>
+              )}
+            </section>
+
+            {/* Activity timeline */}
+            <section className="rounded-xl border border-ink-700/70 bg-ink-900/70 p-3">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted/60">Activity timeline</p>
+              {taskHistory.length === 0 ? (
+                <p className="mt-1.5 text-[11.5px] text-muted">No recorded tasks yet.</p>
+              ) : (
+                <ol className="mt-2 space-y-2 border-l border-ink-700/70 pl-3">
+                  {taskHistory.slice(0, 12).map((t) => (
+                    <li key={t.id} className="relative text-[11.5px]">
+                      <span
+                        className={cn(
+                          "absolute -left-[17px] top-1 h-2 w-2 rounded-full",
+                          t.status === "completed"
+                            ? "bg-emerald-400"
+                            : t.status === "failed"
+                              ? "bg-red-400"
+                              : t.status === "paused"
+                                ? "bg-amber-400"
+                                : "bg-violet-400"
+                        )}
+                      />
+                      <p className="font-medium text-fg">{t.objective || t.originalRequest}</p>
+                      <p className="text-[10.5px] text-muted">
+                        {t.status} · {t.completed.length} done
+                        {t.updatedAt ? ` · ${new Date(t.updatedAt).toLocaleString()}` : ""}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </section>
+          </div>
+        </aside>
+      )}
 
       {/* Tool approval dialog for desktop computer control */}
       {pendingTool && (
@@ -3857,11 +4890,6 @@ export const ChatView = memo(function ChatView() {
       <AutoJbModal
         open={jbOpen}
         onClose={() => setJbOpen(false)}
-        enabled={autoJb}
-        onToggleEnabled={(next) => {
-          setAutoJb(next);
-          writeBool("nexus-auto-jb", next);
-        }}
         instructions={jbInstructions}
         presets={jbPresets}
         onSave={(text, presets) => {

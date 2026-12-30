@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/client-api";
+import { notifyProfileChanged } from "@/lib/backup-client";
 import type { ProfileRow } from "@/lib/types";
 import { Spinner } from "@/components/ui/spinner";
 
@@ -44,6 +45,7 @@ export default function ProfileSettingsPage() {
       });
       setProfile(res.profile);
       setAvatarUrl(res.profile?.avatar_url ?? "");
+      notifyProfileChanged();
       setMessage({ kind: "ok", text: "Profile picture updated." });
     } catch (e) {
       setMessage({ kind: "err", text: e instanceof Error ? e.message : "Failed to upload profile picture" });
@@ -56,8 +58,10 @@ export default function ProfileSettingsPage() {
     setUploading(true);
     setMessage(null);
     try {
-      await apiFetch<{ profile: ProfileRow }>("/api/profile/avatar", { method: "DELETE" });
+      const res = await apiFetch<{ profile: ProfileRow }>("/api/profile/avatar", { method: "DELETE" });
+      setProfile(res.profile);
       setAvatarUrl("");
+      notifyProfileChanged();
       setMessage({ kind: "ok", text: "Profile picture removed." });
     } catch (e) {
       setMessage({ kind: "err", text: e instanceof Error ? e.message : "Failed to remove profile picture" });
@@ -76,6 +80,8 @@ export default function ProfileSettingsPage() {
         body: JSON.stringify({ full_name: fullName, avatar_url: avatarUrl })
       });
       setProfile(res.profile);
+      setAvatarUrl(res.profile?.avatar_url ?? "");
+      notifyProfileChanged();
       setMessage({ kind: "ok", text: "Profile saved." });
     } catch (e) {
       setMessage({ kind: "err", text: e instanceof Error ? e.message : "Failed to save profile" });
@@ -182,13 +188,15 @@ export default function ProfileSettingsPage() {
           <label htmlFor="avatarUrl" className="label">Avatar URL</label>
           <input
             id="avatarUrl"
-            type="url"
+            type="text"
             className="field"
             placeholder="https://example.com/avatar.png"
             value={avatarUrl}
             onChange={(e) => setAvatarUrl(e.target.value)}
           />
-          <p className="hint">Optional. Must start with http:// or https://</p>
+          <p className="hint">
+            Uploaded photos are stored as image data (kept permanently). You can also paste an http(s):// image URL.
+          </p>
         </div>
         <div className="flex items-center justify-between pt-2">
           {profile?.created_at && (
