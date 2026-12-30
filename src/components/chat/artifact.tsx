@@ -1,9 +1,26 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Code2, Copy, ExternalLink, Eye, Maximize2, Minimize2, RotateCw, Smartphone, Sparkles } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  Check,
+  Code2,
+  Copy,
+  ExternalLink,
+  Eye,
+  FolderKanban,
+  GripHorizontal,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  RefreshCw,
+  Smartphone,
+  Sparkles,
+  ZoomIn,
+  ZoomOut
+} from "lucide-react";
 import { Markdown } from "@/components/ui/markdown";
-import ElectricBorder from "@/components/ui/electric-border";
+import { cn } from "@/lib/utils";
 
 export interface Artifact {
   html: string;
@@ -66,26 +83,27 @@ export function extractArtifact(markdown: string): Artifact | null {
  */
 const STORAGE_SHIM = `<script>(function(){try{window.localStorage.getItem("__nexus__");}catch(e){var m={};var api={getItem:function(k){return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;},setItem:function(k,v){m[k]=String(v);},removeItem:function(k){delete m[k];},clear:function(){m={};},key:function(i){return Object.keys(m)[i]||null;}};try{Object.defineProperty(api,"length",{get:function(){return Object.keys(m).length;}});Object.defineProperty(window,"localStorage",{value:api,configurable:true});}catch(_){}}})();</script>`;
 
-/** Tells the chat how tall the app is so the preview card grows to fit it. */
-const RESIZE_SCRIPT = `<script>(function(){var lastH=0,lastW=0;function post(){try{var d=document.documentElement,b=document.body;var h=Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0,b?b.offsetHeight:0);var w=Math.max(d?d.scrollWidth:0,b?b.scrollWidth:0,b?b.offsetWidth:0);h=Math.ceil(h);w=Math.ceil(w);if(h>0&&(Math.abs(h-lastH)>4||Math.abs(w-lastW)>4)){lastH=h;lastW=w;parent.postMessage({type:"nexus-artifact-height",height:h,width:w},"*");}}catch(e){}}window.addEventListener("load",post);window.addEventListener("resize",post);document.addEventListener("click",function(){setTimeout(post,160);},true);document.addEventListener("input",function(){setTimeout(post,160);},true);document.addEventListener("change",function(){setTimeout(post,160);},true);setTimeout(post,120);setTimeout(post,450);setTimeout(post,1200);if(window.ResizeObserver){try{new ResizeObserver(post).observe(document.documentElement);}catch(e){}}})();</script>`;
+/** Tells the card how tall the app's content is so it can grow up to a capped height. */
+const RESIZE_SCRIPT = `<script>(function(){var lastH=0;function post(){try{var d=document.documentElement,b=document.body;var h=Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0,b?b.offsetHeight:0);h=Math.ceil(h);if(h>0&&Math.abs(h-lastH)>4){lastH=h;parent.postMessage({type:"nexus-artifact-height",height:h},"*");}}catch(e){}}window.addEventListener("load",post);window.addEventListener("resize",post);document.addEventListener("click",function(){setTimeout(post,160);},true);document.addEventListener("input",function(){setTimeout(post,160);},true);document.addEventListener("change",function(){setTimeout(post,160);},true);setTimeout(post,120);setTimeout(post,450);setTimeout(post,1200);if(window.ResizeObserver){try{new ResizeObserver(post).observe(document.documentElement);}catch(e){}}})();</script>`;
 const VIEWPORT_META = `<meta name="viewport" content="width=device-width, initial-scale=1">`;
-/** Max height of the inline preview card; taller apps scroll inside it. */
-const MAX_PREVIEW_HEIGHT = 540;
+/** Inline preview never grows taller than this — taller apps scroll inside the frame. */
+const MAX_INLINE_HEIGHT = 560;
+const MIN_PREVIEW_HEIGHT = 200;
+const MAX_RESIZED_HEIGHT = 900;
+const MOBILE_WIDTH = 390;
 
 function withShim(html: string): string {
   let out = html;
   const inject = `${STORAGE_SHIM}${RESIZE_SCRIPT}`;
-  // Keep charset meta first (browsers need it in the first bytes) then inject.
   if (/<meta[^>]+charset[^>]*>/i.test(out)) {
     out = out.replace(/<meta[^>]+charset[^>]*>/i, (m) => m + VIEWPORT_META + inject);
   } else if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (m) => m + VIEWPORT_META + inject);
   } else if (/<html[^>]*>/i.test(out)) {
-    out = out.replace(/<html[^>]*>/i, (m) => m + `<head>${VIEWPORT_META}${inject}</head>`);
+    out = out.replace(/<html[^>]*>/i, (m) => `<head>${VIEWPORT_META}${inject}</head>`);
   } else {
     out = `<meta charset="utf-8">${VIEWPORT_META}${inject}` + out;
   }
-  // Links inside the preview open in a new tab instead of navigating the card.
   if (!/<base\s/i.test(out)) {
     if (/<meta[^>]+charset[^>]*>/i.test(out)) {
       out = out.replace(/<meta[^>]+charset[^>]*>/i, (m) => m + `<base target="_blank">`);
@@ -101,67 +119,67 @@ function withShim(html: string): string {
 export const ArtifactPreview = memo(function ArtifactPreview({
   html,
   title,
-  defaultHeight = 520
+  defaultHeight = 520,
+  projectSrc,
+  workspaceHref
 }: {
   html: string;
   title: string;
   defaultHeight?: number;
+  /** When the artifact belongs to a stored project, load the live project files instead of inline HTML. */
+  projectSrc?: string;
+  /** Link to the full project workspace (file explorer, terminal, revisions). */
+  workspaceHref?: string;
 }) {
   const [view, setView] = useState<"preview" | "code">("preview");
   const [expanded, setExpanded] = useState(false);
-  const [mobile, setMobile] = useState(false);
+  const [device, setDevice] = useState<"desktop" | "mobile">("desktop");
+  const [zoom, setZoom] = useState(100);
   const [reloadKey, setReloadKey] = useState(0);
   const [copied, setCopied] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [autoHeight, setAutoHeight] = useState<number | null>(null);
   const [containerW, setContainerW] = useState(0);
-  const [containerH, setContainerH] = useState(0);
-  const [contentW, setContentW] = useState<number | null>(null);
+  const [customHeight, setCustomHeight] = useState<number | null>(null);
+  const [resizing, setResizing] = useState(false);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const holderRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const doc = useMemo(() => withShim(html), [html]);
+  const usingProject = Boolean(projectSrc);
 
-  // Auto-fit the card to the app's real content height (no cramped inner scroll).
-  // Also detect apps that are wider than the chat column so we can scale them down.
+  const reload = useCallback(() => {
+    setLoaded(false);
+    setAutoHeight(null);
+    setReloadKey((k) => k + 1);
+  }, []);
+
+  // Reset transient preview state when the content source changes (new reply).
+  useEffect(() => {
+    setLoaded(false);
+    setAutoHeight(null);
+    setReloadKey((k) => k + 1);
+  }, [html, projectSrc]);
+
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       const frameEl = frameRef.current;
       if (!frameEl || e.source !== frameEl.contentWindow) return;
-      const data = e.data as { type?: unknown; height?: unknown; width?: unknown } | null;
+      const data = e.data as { type?: unknown; height?: unknown } | null;
       if (!data || data.type !== "nexus-artifact-height" || typeof data.height !== "number") return;
       const h = Math.round(data.height);
       if (!Number.isFinite(h) || h < 80) return;
-      // Store the app's real content height. The visible card is capped below so
-      // the inline preview stays a ChatGPT-style scrollable frame.
-      setAutoHeight(Math.max(220, Math.min(6000, h + 8)));
-      if (typeof data.width === "number" && Number.isFinite(data.width)) {
-        const w = Math.round(data.width);
-        const viewportW = frameEl.clientWidth || 0;
-        setContentW(w > viewportW + 4 ? w : null);
-      }
+      setAutoHeight(Math.max(120, Math.min(6000, h + 4)));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
-  // Track the available width of the preview slot.
+  // Track the available width so the frame always fits inside the chat column.
   useEffect(() => {
     const el = holderRef.current;
     if (!el) return;
-    let last = -1;
-    let lastH = -1;
-    const update = () => {
-      const w = Math.round(el.clientWidth);
-      const h = Math.round(el.clientHeight);
-      if (h !== lastH) {
-        lastH = h;
-        setContainerH(h);
-      }
-      if (w === last) return;
-      last = w;
-      setContainerW(w);
-      setContentW(null);
-    };
+    const update = () => setContainerW(Math.round(el.clientWidth));
     update();
     if (typeof ResizeObserver === "undefined") {
       window.addEventListener("resize", update);
@@ -171,6 +189,44 @@ export const ArtifactPreview = memo(function ArtifactPreview({
     ro.observe(el);
     return () => ro.disconnect();
   }, [expanded, view]);
+
+  // Escape closes the full-screen preview.
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExpanded(false);
+    };
+    window.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [expanded]);
+
+  // Drag handle under the frame to resize the preview height.
+  const onResizeStart = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const rect = bodyRef.current?.getBoundingClientRect();
+      const startH = customHeight ?? rect?.height ?? defaultHeight;
+      setResizing(true);
+      const move = (ev: PointerEvent) => {
+        const next = Math.max(MIN_PREVIEW_HEIGHT, Math.min(MAX_RESIZED_HEIGHT, Math.round(startH + ev.clientY - startY)));
+        setCustomHeight(next);
+      };
+      const up = () => {
+        setResizing(false);
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    },
+    [customHeight, defaultHeight]
+  );
 
   const copyCode = async () => {
     try {
@@ -182,8 +238,14 @@ export const ArtifactPreview = memo(function ArtifactPreview({
     }
   };
 
-  const openInTab = () => {
+  const openSeparately = () => {
     try {
+      if (projectSrc) {
+        const url = new URL(projectSrc, window.location.origin);
+        url.searchParams.set("v", String(Date.now()));
+        window.open(url.toString(), "_blank", "noopener,noreferrer");
+        return;
+      }
       const url = URL.createObjectURL(new Blob([doc], { type: "text/html" }));
       window.open(url, "_blank", "noopener,noreferrer");
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
@@ -192,188 +254,264 @@ export const ArtifactPreview = memo(function ArtifactPreview({
     }
   };
 
-  // Fit logic: render the app at the column width. If its content is wider than
-  // the column, give the iframe a virtual desktop width and scale it down so
-  // nothing is ever clipped. Same deal for the mobile (390px) preview.
-  const naturalWidth = mobile && !expanded ? 390 : Math.max(containerW, 1);
-  const virtualWidth =
-    contentW && contentW > naturalWidth ? Math.min(contentW, 2400) : naturalWidth;
-  const scale =
-    containerW > 0 && virtualWidth > containerW ? containerW / virtualWidth : 1;
-  const fitWidth = containerW > 0;
+  // Height: explicit drag height wins; otherwise content auto-height capped for inline.
+  const contentHeight = Math.min(autoHeight ?? defaultHeight, MAX_INLINE_HEIGHT);
+  const inlineHeight = customHeight ?? Math.max(MIN_PREVIEW_HEIGHT, contentHeight);
+  const frameHeight = expanded ? "100%" : `${inlineHeight}px`;
+  const mobileWidth = Math.max(280, Math.min(MOBILE_WIDTH, Math.max(containerW, 280)));
+  const frameWidth = device === "mobile" ? `${mobileWidth}px` : "100%";
+  const scale = zoom / 100;
 
-  // ChatGPT-style: the inline card is capped at ~540px visible and taller apps
-  // scroll inside it. When the app is scaled down to fit the column, the iframe
-  // gets extra virtual height so the visible cap stays ~540px tall.
-  const capVirtual = Math.round(MAX_PREVIEW_HEIGHT / (scale || 1));
-  const frameHeight: number | "100%" = expanded
-    ? "100%"
-    : Math.max(220, Math.min(autoHeight ?? defaultHeight, capVirtual));
-  const scaledHeight =
-    typeof frameHeight === "number" ? Math.max(160, Math.ceil(frameHeight * scale)) : undefined;
+  const toolbar = (
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-ink-700/70 bg-ink-850/80 px-2.5 py-2">
+      <span className="mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-violet-500 to-fuchsia-500 text-white">
+        <Sparkles className="h-3 w-3" />
+      </span>
+      <div className="min-w-0 flex-1 basis-24">
+        <p className="truncate text-[12.5px] font-semibold tracking-tight text-fg">{title}</p>
+        <p className="truncate text-[10px] uppercase tracking-wider text-muted/70">
+          {usingProject ? "Project preview · live files" : "Interactive app · runs live"}
+        </p>
+      </div>
 
-  const frame = (
+      <div className="flex items-center gap-0.5 rounded-lg border border-ink-700/80 bg-ink-950/60 p-0.5" role="group" aria-label="Preview view">
+        <button
+          type="button"
+          onClick={() => setView("preview")}
+          aria-pressed={view === "preview"}
+          className={cn(
+            "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition",
+            view === "preview" ? "bg-violet-500/20 text-violet-100" : "text-muted hover:text-fg"
+          )}
+          title="Preview"
+        >
+          <Eye className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Preview</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setView("code")}
+          aria-pressed={view === "code"}
+          className={cn(
+            "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition",
+            view === "code" ? "bg-violet-500/20 text-violet-100" : "text-muted hover:text-fg"
+          )}
+          title="Code"
+        >
+          <Code2 className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Code</span>
+        </button>
+      </div>
+
+      {view === "preview" && (
+        <>
+          <div className="flex items-center gap-0.5 rounded-lg border border-ink-700/80 bg-ink-950/60 p-0.5" role="group" aria-label="Preview size">
+            <button
+              type="button"
+              onClick={() => setDevice("desktop")}
+              aria-pressed={device === "desktop"}
+              className={cn(
+                "rounded-md p-1 transition",
+                device === "desktop" ? "bg-violet-500/20 text-violet-100" : "text-muted hover:text-fg"
+              )}
+              title="Desktop view"
+              aria-label="Desktop view"
+            >
+              <Monitor className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setDevice("mobile")}
+              aria-pressed={device === "mobile"}
+              className={cn(
+                "rounded-md p-1 transition",
+                device === "mobile" ? "bg-violet-500/20 text-violet-100" : "text-muted hover:text-fg"
+              )}
+              title="Mobile view"
+              aria-label="Mobile view"
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-0.5 rounded-lg border border-ink-700/80 bg-ink-950/60 p-0.5" role="group" aria-label="Zoom">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(50, z - 10))}
+              className="rounded-md p-1 text-muted transition hover:bg-ink-800 hover:text-fg"
+              title="Zoom out"
+              aria-label="Zoom out"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom(100)}
+              className="w-9 rounded-md py-1 text-center font-mono text-[10.5px] text-muted transition hover:bg-ink-800 hover:text-fg"
+              title="Reset zoom to 100%"
+              aria-label={`Zoom ${zoom} percent, click to reset`}
+            >
+              {zoom}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(150, z + 10))}
+              className="rounded-md p-1 text-muted transition hover:bg-ink-800 hover:text-fg"
+              title="Zoom in"
+              aria-label="Zoom in"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={reload}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted transition hover:bg-ink-800 hover:text-fg"
+            title="Refresh preview"
+            aria-label="Refresh"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+        </>
+      )}
+
+      <button
+        type="button"
+        onClick={openSeparately}
+        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted transition hover:bg-ink-800 hover:text-fg"
+        title="Open separately"
+        aria-label="Open separately"
+      >
+        <ExternalLink className="h-3.5 w-3.5" />
+      </button>
+      {workspaceHref && (
+        <Link
+          href={workspaceHref}
+          className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/15"
+          title="Open the full project workspace"
+          aria-label="Open project workspace"
+        >
+          <FolderKanban className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Workspace</span>
+        </Link>
+      )}
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className={cn(
+          "inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted transition hover:bg-ink-800 hover:text-fg",
+          expanded && "bg-violet-500/20 text-violet-100"
+        )}
+        title={expanded ? "Exit full screen" : "Full screen"}
+        aria-label={expanded ? "Exit full screen" : "Full screen"}
+      >
+        {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+        <span className="hidden md:inline">{expanded ? "Exit" : "Full screen"}</span>
+      </button>
+    </div>
+  );
+
+  const previewBody = (
     <div
-      ref={holderRef}
-      className={
-        view === "preview"
-          ? `${expanded ? "flex min-h-0 flex-1" : "relative"} overflow-hidden ${mobile && !expanded ? "bg-ink-950/70" : ""}`
-          : "hidden"
-      }
-      style={expanded ? { width: "100%", overflow: "hidden" } : { height: scaledHeight, width: "100%" }}
+      ref={bodyRef}
+      className={cn(
+        "relative min-w-0 overflow-hidden bg-ink-950/70",
+        expanded ? "flex min-h-0 flex-1 flex-col" : ""
+      )}
+      style={expanded ? undefined : { height: inlineHeight }}
     >
-      <iframe
-        ref={frameRef}
-        key={`${reloadKey}-${view}`}
-        title={title}
-        srcDoc={doc}
-        sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock"
-        allow="fullscreen; autoplay; clipboard-write"
-        onLoad={() => setLoaded(true)}
-        className="border-0 bg-white"
-        style={{
-          width: fitWidth ? virtualWidth : mobile && !expanded ? 390 : "100%",
-          maxWidth: "none",
-          height:
-            expanded
-              ? containerH > 0 && scale < 1
-                ? Math.round(containerH / scale)
-                : "100%"
-              : frameHeight,
-          transform: scale < 1 ? `scale(${scale})` : undefined,
-          transformOrigin: "top left",
-          display: "block"
-        }}
-      />
-      {!loaded && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ink-950/80 text-xs text-muted">
-          <span className="text-shimmer font-medium">Rendering preview…</span>
+      <div className="flex h-full w-full justify-center">
+        <div
+          className={cn("relative h-full", device === "mobile" && "rounded-xl border border-ink-700/70 bg-white shadow-xl")}
+          style={{ width: device === "mobile" ? frameWidth : "100%", maxWidth: "100%" }}
+        >
+          <iframe
+            ref={frameRef}
+            key={`${reloadKey}-${usingProject ? "project" : "inline"}`}
+            title={title}
+            {...(usingProject
+              ? { src: `${projectSrc}${projectSrc?.includes("?") ? "&" : "?"}v=${reloadKey}` }
+              : { srcDoc: doc })}
+            sandbox={
+              usingProject
+                ? "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"
+                : "allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock"
+            }
+            allow="fullscreen; autoplay; clipboard-write"
+            onLoad={() => setLoaded(true)}
+            className="block h-full w-full border-0 bg-white"
+            style={{
+              zoom: scale,
+              height: scale !== 1 ? undefined : "100%"
+            }}
+          />
+          {!loaded && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-ink-950/80 text-xs text-muted">
+              <span className="text-shimmer font-medium">Rendering preview…</span>
+            </div>
+          )}
+        </div>
+      </div>
+      {!expanded && (
+        <div
+          onPointerDown={onResizeStart}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize preview height"
+          title="Drag to resize preview"
+          className={cn(
+            "absolute bottom-0 left-1/2 flex h-4 w-16 -translate-x-1/2 cursor-row-resize items-center justify-center rounded-t-md text-muted/50 transition hover:text-violet-300",
+            resizing && "text-violet-300"
+          )}
+        >
+          <GripHorizontal className="h-3.5 w-3.5" />
         </div>
       )}
+    </div>
+  );
+
+  const codeView = (
+    <div className="relative max-h-[520px] overflow-auto bg-ink-950/80">
+      <button
+        type="button"
+        onClick={copyCode}
+        className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-lg border border-ink-700 bg-ink-850/90 px-2 py-1 text-[11px] font-medium text-muted transition hover:text-fg"
+      >
+        {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+        {copied ? "Copied" : "Copy"}
+      </button>
+      <pre className="overflow-x-auto p-4 pr-20 text-[12px] leading-5 text-muted">
+        <code>{html}</code>
+      </pre>
     </div>
   );
 
   const card = (
     <div
-      className={
+      className={cn(
+        "flex min-w-0 flex-col overflow-hidden border border-violet-500/25 bg-ink-900/70",
         expanded
-          ? "flex h-full w-full flex-col overflow-hidden rounded-2xl border border-violet-500/30 bg-ink-900 shadow-[0_30px_90px_-20px_rgba(0,0,0,0.9)]"
-          : "artifact-card overflow-hidden rounded-2xl border border-violet-500/25 bg-ink-900/70"
-      }
-    >
-      <div className="flex items-center gap-2.5 border-b border-ink-700/70 bg-ink-850/80 px-3 py-2">
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-violet-500 to-fuchsia-500 text-white shadow-[0_0_18px_-4px_rgba(168,85,247,0.8)]">
-          <Sparkles className="h-3.5 w-3.5" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px] font-semibold tracking-tight text-fg">{title}</p>
-          <p className="text-[10.5px] uppercase tracking-wider text-muted/80">
-            Interactive app · runs live in this chat
-          </p>
-        </div>
-        <div className="flex items-center gap-1 text-muted">
-          <button
-            type="button"
-            onClick={() => setView(view === "preview" ? "code" : "preview")}
-            className="inline-flex items-center gap-1 rounded-lg border border-ink-700/80 bg-ink-950/60 px-2 py-1 text-[11px] font-medium transition hover:border-violet-500/50 hover:text-fg"
-            title={view === "preview" ? "View code" : "View preview"}
-          >
-            {view === "preview" ? <Code2 className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            {view === "preview" ? "Code" : "Preview"}
-          </button>
-          {view === "preview" && !expanded && (
-            <button
-              type="button"
-              onClick={() => setMobile((v) => !v)}
-              className={`icon-btn-44 flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-ink-800 hover:text-fg ${mobile ? "bg-violet-600/25 text-violet-200" : ""}`}
-              title={mobile ? "Show desktop width" : "Show mobile width"}
-              aria-label={mobile ? "Show desktop width" : "Show mobile width"}
-            >
-              <Smartphone className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {view === "preview" && (
-            <button
-              type="button"
-              onClick={() => {
-                setLoaded(false);
-                setAutoHeight(null);
-                setReloadKey((k) => k + 1);
-              }}
-              className="icon-btn-44 flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-ink-800 hover:text-fg"
-              title="Reload preview"
-              aria-label="Reload preview"
-            >
-              <RotateCw className="h-3.5 w-3.5" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={openInTab}
-            className="icon-btn-44 flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-ink-800 hover:text-fg"
-            title="Open in new tab"
-            aria-label="Open preview in new tab"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="icon-btn-44 flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-ink-800 hover:text-fg"
-            title={expanded ? "Exit fullscreen" : "Fullscreen preview"}
-            aria-label={expanded ? "Exit fullscreen" : "Fullscreen preview"}
-          >
-            {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-          </button>
-        </div>
-      </div>
-
-      {view === "preview" ? (
-        frame
-      ) : (
-        <div className="relative max-h-[520px] overflow-auto bg-ink-950/80">
-          <button
-            type="button"
-            onClick={copyCode}
-            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-lg border border-ink-700 bg-ink-850/90 px-2 py-1 text-[11px] font-medium text-muted transition hover:text-fg"
-          >
-            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            {copied ? "Copied" : "Copy"}
-          </button>
-          <pre className="overflow-x-auto p-4 pr-20 text-[12px] leading-5 text-muted">
-            <code>{html}</code>
-          </pre>
-        </div>
+          ? "h-full w-full rounded-2xl border-violet-500/30 bg-ink-900 shadow-[0_30px_90px_-20px_rgba(0,0,0,0.9)]"
+          : "artifact-card max-w-full rounded-2xl"
       )}
-    </div>
-  );
-
-  const framed = (
-    <ElectricBorder
-      borderRadius={16}
-      chaos={0.45}
-      spread={0.5}
-      thickness={1.4}
-      strands={3}
-      glow={0.55}
-      intensity={0.9}
-      speed={1}
-      interactive
-      className={expanded ? "h-full w-full" : "my-3"}
-      style={expanded ? { height: "100%", display: "flex", flexDirection: "column" } : undefined}
     >
-      {card}
-    </ElectricBorder>
+      {toolbar}
+      {view === "preview" ? previewBody : codeView}
+    </div>
   );
 
   if (expanded) {
     return (
-      <div className="fixed inset-0 z-[80] flex flex-col bg-black/80 p-3 backdrop-blur-sm sm:p-5" role="dialog" aria-modal="true" aria-label={title}>
-        {framed}
+      <div
+        className="fixed inset-0 z-[80] flex flex-col bg-black/85 p-2 backdrop-blur-sm sm:p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${title} preview`}
+      >
+        {card}
       </div>
     );
   }
-  return framed;
+  return <div className="my-3 min-w-0 max-w-full">{card}</div>;
 });
 
 /**
@@ -382,17 +520,19 @@ export const ArtifactPreview = memo(function ArtifactPreview({
  */
 export const RichMessage = memo(function RichMessage({
   content,
-  artifacts
+  artifacts,
+  projectSrc
 }: {
   content: string;
   artifacts: boolean;
+  projectSrc?: string;
 }) {
   const art = useMemo(() => (artifacts ? extractArtifact(content) : null), [content, artifacts]);
   if (!art) return <Markdown content={content} />;
   return (
     <>
       {art.rest ? <Markdown content={art.rest} /> : null}
-      <ArtifactPreview html={art.html} title={art.title} />
+      <ArtifactPreview html={art.html} title={art.title} projectSrc={projectSrc} />
     </>
   );
 });

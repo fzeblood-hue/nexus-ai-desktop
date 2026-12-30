@@ -21,14 +21,14 @@ export const INSTALLER_ARTIFACTS: InstallerArtifact[] = [
     name: "Nexus-AI-Desktop-Setup-1.0.0.exe",
     kind: "installer",
     platform: "Windows",
-    sizeBytes: 122067497,
+    sizeBytes: 122073025,
     parts: 2
   },
   {
     name: "Nexus-AI-Desktop-1.0.0.exe",
     kind: "portable",
     platform: "Windows",
-    sizeBytes: 110838001,
+    sizeBytes: 110840707,
     parts: 2
   }
 ];

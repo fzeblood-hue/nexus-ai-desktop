@@ -19,11 +19,16 @@ import {
   BUTTON_FINISHES,
   DEFAULT_UI_PREFS,
   FONTS,
+  getUiPrefs,
+  sanitizeSavedThemes,
+  sanitizeThemeTokens,
   saveUiPrefs,
   type AccentId,
   type ButtonFinish,
   type DockPlacement,
   type FontId,
+  type ThemePreset,
+  type ThemeTokens,
   type UiPrefs
 } from "@/lib/ui-prefs";
 import { playSound } from "@/lib/sound";
@@ -48,6 +53,8 @@ interface Row {
   custom_bg?: string;
   custom_surface?: string;
   custom_text?: string;
+  theme_tokens?: ThemeTokens | null;
+  saved_themes?: ThemePreset[] | null;
 }
 
 interface NetworkInfo {
@@ -96,7 +103,9 @@ const BROWSER_LIST: { id: BrowserId; label: string }[] = [
 ];
 
 function toUiPrefs(row: Row): UiPrefs {
+  const local = getUiPrefs();
   return {
+    ...local,
     buttonFinish: row.button_finish,
     dockPlacement: row.dock_placement,
     accent: row.accent,
@@ -104,10 +113,15 @@ function toUiPrefs(row: Row): UiPrefs {
     soundsEnabled: row.sounds_enabled,
     soundVolume: row.sound_volume,
     customTheme: Boolean(row.custom_theme),
-    customAccent: row.custom_accent || "#8b5cf6",
-    customBg: row.custom_bg || "#07060b",
-    customSurface: row.custom_surface || "#0f0e17",
-    customText: row.custom_text || "#eceae5"
+    customAccent: row.custom_accent || local.themeTokens.primary,
+    customBg: row.custom_bg || local.themeTokens.background,
+    customSurface: row.custom_surface || local.themeTokens.panel,
+    customText: row.custom_text || local.themeTokens.text,
+    themeTokens:
+      row.theme_tokens && typeof row.theme_tokens === "object"
+        ? sanitizeThemeTokens(row.theme_tokens, local.themeTokens)
+        : local.themeTokens,
+    savedThemes: row.saved_themes ? sanitizeSavedThemes(row.saved_themes) : local.savedThemes
   };
 }
 

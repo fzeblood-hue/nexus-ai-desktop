@@ -17,6 +17,8 @@ export interface LocalDb {
   desktop_links: LocalRow[];
   projects: LocalRow[];
   project_files: LocalRow[];
+  project_revisions: LocalRow[];
+  project_builds: LocalRow[];
   delete_requests: LocalRow[];
 }
 
@@ -34,6 +36,8 @@ const EMPTY_DB: LocalDb = {
   desktop_links: [],
   projects: [],
   project_files: [],
+  project_revisions: [],
+  project_builds: [],
   delete_requests: []
 };
 
@@ -73,6 +77,8 @@ export function readDb(): LocalDb {
       desktop_links: [],
       projects: [],
       project_files: [],
+      project_revisions: [],
+      project_builds: [],
       delete_requests: []
     };
   }

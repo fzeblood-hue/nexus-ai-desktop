@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { deleteProjectFile, writeProjectFile } from "@/lib/projects";
+import { captureProjectRevision } from "@/lib/project-server";
 
 export const dynamic = "force-dynamic";
 
@@ -56,8 +57,15 @@ export async function POST(request: NextRequest, { params }: Params) {
     .update({ updated_at: new Date().toISOString() })
     .eq("id", id)
     .eq("user_id", user.id);
+  const revision = await captureProjectRevision(supabase, user.id, id, {
+    label: typeof body.label === "string" && body.label.trim() ? body.label : `Saved ${written.path}`,
+    kind: "save"
+  });
 
-  return NextResponse.json({ file: { path: written.path, size: written.size } });
+  return NextResponse.json({
+    file: { path: written.path, size: written.size },
+    revision: revision?.revision ?? null
+  });
 }
 
 export async function DELETE(request: NextRequest, { params }: Params) {
@@ -82,6 +90,9 @@ export async function DELETE(request: NextRequest, { params }: Params) {
     .eq("project_id", id)
     .eq("user_id", user.id)
     .eq("path", rel);
+  if (deleted) {
+    await captureProjectRevision(supabase, user.id, id, { label: `Deleted ${rel}`, kind: "delete" });
+  }
 
   return NextResponse.json({ ok: deleted });
 }

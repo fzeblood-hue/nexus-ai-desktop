@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   Check,
+  Code2,
   Copy,
   Download,
   FileCode2,
@@ -130,6 +131,20 @@ export default function ProjectsPage() {
     void loadProjects();
     void loadChats();
   }, [loadProjects, loadChats]);
+
+  // Sidebar "New project" link lands here with ?new=1 — jump straight to the name field.
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("new") === "1") {
+        const el = document.getElementById("new-project-name") as HTMLInputElement | null;
+        el?.scrollIntoView({ block: "center" });
+        el?.focus();
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     const handler = () => void loadChats();
@@ -362,6 +377,7 @@ export default function ProjectsPage() {
         <div className="panel h-fit p-3">
           <div className="flex gap-1.5">
             <input
+              id="new-project-name"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               onKeyDown={(e) => {
@@ -512,6 +528,9 @@ export default function ProjectsPage() {
                       </span>
                     )}
                   </button>
+                  <Link href={`/projects/${activeProject.id}`} className="btn-secondary px-3 py-1.5 text-xs">
+                    <Code2 className="h-3.5 w-3.5" /> Open workspace
+                  </Link>
                   <button
                     type="button"
                     onClick={() => router.push(`/chat?project=${activeProject.id}`)}

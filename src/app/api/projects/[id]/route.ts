@@ -49,12 +49,34 @@ export async function PATCH(request: NextRequest, { params }: Params) {
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
-  const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
-  if (!name) return NextResponse.json({ error: "Name is required" }, { status: 400 });
+  const updates: Record<string, unknown> = {};
+
+  if (body.name !== undefined) {
+    const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+    if (!name) return NextResponse.json({ error: "Name is required" }, { status: 400 });
+    updates.name = name;
+  }
+  if (body.description !== undefined) {
+    updates.description = typeof body.description === "string" ? body.description.trim().slice(0, 300) : "";
+  }
+  if (body.settings !== undefined) {
+    if (!body.settings || typeof body.settings !== "object" || Array.isArray(body.settings)) {
+      return NextResponse.json({ error: "settings must be an object" }, { status: 400 });
+    }
+    const raw = body.settings as Record<string, unknown>;
+    const settings: Record<string, string> = {};
+    for (const key of ["startCommand", "buildCommand", "testCommand", "installCommand", "previewPath", "framework"]) {
+      if (typeof raw[key] === "string") settings[key] = raw[key].trim().slice(0, 300);
+    }
+    updates.settings = settings;
+  }
+  if (Object.keys(updates).length === 0) {
+    return NextResponse.json({ error: "Nothing to update" }, { status: 400 });
+  }
 
   const { data, error } = await supabase
     .from("projects")
-    .update({ name })
+    .update(updates)
     .eq("id", id)
     .eq("user_id", user.id)
     .select("*")
@@ -84,6 +106,8 @@ export async function DELETE(_request: NextRequest, { params }: Params) {
     .eq("user_id", user.id)
     .eq("project_id", id);
   await supabase.from("project_files").delete().eq("project_id", id).eq("user_id", user.id);
+  await supabase.from("project_revisions").delete().eq("project_id", id).eq("user_id", user.id);
+  await supabase.from("project_builds").delete().eq("project_id", id).eq("user_id", user.id);
   await supabase.from("projects").delete().eq("id", id).eq("user_id", user.id);
   removeProjectDir(id);
   return NextResponse.json({ ok: true });

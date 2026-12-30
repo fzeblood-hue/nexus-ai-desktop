@@ -212,7 +212,6 @@ const TABLE_DEFAULTS: Record<string, LocalRow> = {
   messages: { model_id: null, provider: null, attachments: null, tokens_used: null },
   favorite_models: {},
   uploaded_files: { conversation_id: null },
-  projects: { name: "Untitled project", description: "", conversation_id: null },
   project_files: { path: "", content: "", size: 0, language: null },
   obliterated_settings: {
     button_finish: "flat",
@@ -228,8 +227,13 @@ const TABLE_DEFAULTS: Record<string, LocalRow> = {
     custom_accent: "#8b5cf6",
     custom_bg: "#07060b",
     custom_surface: "#0f0e17",
-    custom_text: "#eceae5"
-  }
+    custom_text: "#eceae5",
+    theme_tokens: null,
+    saved_themes: []
+  },
+  projects: { name: "Untitled project", description: "", conversation_id: null, settings: {} },
+  project_revisions: {},
+  project_builds: {}
 };
 
 const NO_ID_TABLES = new Set(["profiles", "user_preferences", "custom_instructions", "obliterated_settings"]);

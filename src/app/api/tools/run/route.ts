@@ -10,16 +10,17 @@ import { createClient } from "@/lib/supabase/server";
 import { rateLimit } from "@/lib/rate-limit";
 import { deleteProjectFile, projectDir, readProjectFile, writeProjectFile } from "@/lib/projects";
 import { generateMedia } from "@/lib/media";
+import { runProjectShell } from "@/lib/project-runner";
+import { captureProjectRevision, recordProjectBuild } from "@/lib/project-server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-// Shell commands from chat are off unless the operator explicitly opts in.
-// On a hosted server an arbitrary shell command could read other users' data,
-// the app source, or environment secrets.
-const PROJECT_COMMANDS_ENABLED = process.env.NEXUS_ENABLE_PROJECT_COMMANDS === "1";
+// Project build/run/test commands are part of the application builder and are
+// enabled by default. Operators can opt out by setting NEXUS_ENABLE_PROJECT_COMMANDS=0.
+const PROJECT_COMMANDS_ENABLED = process.env.NEXUS_ENABLE_PROJECT_COMMANDS !== "0";
 const MAX_FETCH_CHARS = 15_000;
 const MAX_READ_CHARS = 12_000;
 const MAX_FETCH_BYTES = 600_000;
@@ -341,87 +342,6 @@ function searchProjectTree(rootDir: string, query: string): { path: string; line
   return out;
 }
 
-/** Run a shell command inside the attached project folder, with a hard timeout. */
-function runProjectShell(
-  rootDir: string,
-  command: string,
-  cwdRel: string,
-  timeoutMs: number
-): Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; cwd: string; error?: string }> {
-  const MAX_OUT = 12_000;
-  // Resolve the working dir inside the project root only.
-  const root = path.resolve(rootDir);
-  let cwd = root;
-  if (cwdRel) {
-    const candidate = path.resolve(root, cwdRel);
-    if (candidate === root || candidate.startsWith(root + path.sep)) cwd = candidate;
-  }
-  if (!fs.existsSync(cwd)) {
-    return Promise.resolve({ ok: false, exitCode: null, stdout: "", stderr: "", cwd, error: `Working folder does not exist: ${cwdRel}` });
-  }
-  // Never inherit the server's environment — it holds OAuth secrets, provider
-  // keys, and tokens a project command has no business reading.
-  const safeEnv: NodeJS.ProcessEnv = { NODE_ENV: process.env.NODE_ENV };
-  for (const key of ["PATH", "HOME", "USERPROFILE", "SystemRoot", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "LANG"]) {
-    const value = process.env[key];
-    if (value !== undefined) safeEnv[key] = value;
-  }
-  return new Promise((resolve) => {
-    const isWin = process.platform === "win32";
-    const child = isWin
-      ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
-          cwd,
-          env: safeEnv,
-          windowsHide: true
-        })
-      : spawn("/bin/bash", ["-lc", command], { cwd, env: safeEnv });
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (result: { ok: boolean; exitCode: number | null; stdout: string; stderr: string; cwd: string; error?: string }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        child.kill();
-      } catch {
-        // already dead
-      }
-      resolve({
-        ...result,
-        stdout: result.stdout.length > MAX_OUT ? result.stdout.slice(0, MAX_OUT) + "\n…[truncated]" : result.stdout,
-        stderr: result.stderr.length > MAX_OUT ? result.stderr.slice(0, MAX_OUT) + "\n…[truncated]" : result.stderr
-      });
-    };
-    const timer = setTimeout(() => {
-      finish({
-        ok: false,
-        exitCode: null,
-        stdout,
-        stderr: stderr + `\nCommand timed out after ${Math.round(timeoutMs / 1000)}s.`,
-        cwd,
-        error: "Timed out"
-      });
-    }, timeoutMs);
-
-    child.stdout?.on("data", (d) => {
-      stdout += d.toString();
-      if (stdout.length > MAX_OUT * 2) stdout = stdout.slice(0, MAX_OUT * 2);
-    });
-    child.stderr?.on("data", (d) => {
-      stderr += d.toString();
-      if (stderr.length > MAX_OUT * 2) stderr = stderr.slice(0, MAX_OUT * 2);
-    });
-    child.on("error", (err) => {
-      finish({ ok: false, exitCode: null, stdout, stderr, cwd, error: err.message });
-    });
-    child.on("close", (code) => {
-      finish({ ok: code === 0, exitCode: code, stdout: stdout.trim(), stderr: stderr.trim(), cwd });
-    });
-  });
-}
-
 /** Locate an installed Chromium browser (Chrome, then Edge) for headless screenshots. */
 function findBrowser(): string | null {
   const candidates =
@@ -493,7 +413,7 @@ function capturePage(
     const timer = setTimeout(() => {
       done({ ok: false, error: `Browser timed out after 25s rendering ${targetUrl}` });
     }, 25_000);
-    child.on("error", (err) => done({ ok: false, error: err.message }));
+    child.on("error", (err: Error) => done({ ok: false, error: err.message }));
     child.on("close", () => {
       try {
         if (fs.existsSync(shotPath)) {
@@ -729,7 +649,17 @@ export async function POST(request: NextRequest) {
       const cwdRel = typeof args.cwd === "string" ? args.cwd.trim() : "";
       const rawTimeout = typeof args.timeoutMs === "number" ? args.timeoutMs : 30_000;
       const timeoutMs = Math.max(1_000, Math.min(120_000, rawTimeout));
-      return NextResponse.json(await runProjectShell(rootDir, command, cwdRel, timeoutMs));
+      const started = Date.now();
+      const result = await runProjectShell(rootDir, command, cwdRel, timeoutMs);
+      await recordProjectBuild(supabase, user.id, projectId, {
+        command,
+        exitCode: result.exitCode,
+        ok: result.ok,
+        stdout: result.stdout,
+        stderr: result.stderr ?? result.error ?? "",
+        durationMs: Date.now() - started
+      });
+      return NextResponse.json(result);
     }
 
     const rel = String(args.path ?? "").trim();
@@ -752,6 +682,10 @@ export async function POST(request: NextRequest) {
         .update({ updated_at: new Date().toISOString() })
         .eq("id", projectId)
         .eq("user_id", user.id);
+      await captureProjectRevision(supabase, user.id, projectId, {
+        label: `Deleted ${rel}`,
+        kind: "delete"
+      });
       return NextResponse.json({ ok: true, path: rel, deleted: true });
     }
 
@@ -790,8 +724,17 @@ export async function POST(request: NextRequest) {
       .update({ updated_at: new Date().toISOString() })
       .eq("id", projectId)
       .eq("user_id", user.id);
+    const revision = await captureProjectRevision(supabase, user.id, projectId, {
+      label: `Saved ${written.path}`,
+      kind: "save"
+    });
 
-    return NextResponse.json({ ok: true, path: written.path, size: written.size });
+    return NextResponse.json({
+      ok: true,
+      path: written.path,
+      size: written.size,
+      revision: revision?.revision ?? null
+    });
   }
 
   return NextResponse.json({ ok: false, error: `Unknown tool: ${tool}` }, { status: 400 });

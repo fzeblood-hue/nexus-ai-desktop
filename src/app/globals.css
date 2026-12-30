@@ -21,6 +21,20 @@
   --violet-500: 139 92 246;
   --violet-600: 124 58 237;
   --violet-700: 109 40 217;
+  /* Semantic surfaces — the live theme editor overrides these inline. */
+  --sidebar-bg: rgb(var(--ink-900));
+  --chat-bg: rgb(var(--ink-950));
+  --panel-bg: rgb(var(--ink-850));
+  --app-bg: rgb(var(--ink-950));
+  --line: rgb(var(--ink-700));
+  --hover-surface: rgb(var(--ink-800));
+  --selected-surface: rgb(var(--violet-500) / 0.16);
+  --btn-bg: rgb(var(--violet-600));
+  --btn-hover: rgb(var(--violet-500));
+  --accent-1: rgb(var(--violet-500));
+  --accent-2: rgb(var(--violet-400));
+  --ui-radius: 0.75rem;
+  --ui-blur: 14px;
   color-scheme: dark;
 }
 
@@ -177,7 +191,7 @@ body {
 }
 
 body {
-  background-color: rgb(var(--ink-950));
+  background-color: var(--app-bg);
   color: rgb(var(--fg));
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -1371,4 +1385,92 @@ html.light .float-field input:not(:placeholder-shown) + label {
   .artifact-card {
     animation: none;
   }
+}
+
+/* ── Live theme editor: semantic surfaces, density, glass, radius, states ── */
+html[data-density="compact"] { font-size: 15px; }
+html[data-density="comfortable"] { font-size: 16px; }
+html[data-density="spacious"] { font-size: 17px; }
+
+.app-sidebar {
+  background-color: var(--sidebar-bg);
+  border-color: var(--line);
+}
+.app-chat-root {
+  background-color: var(--chat-bg);
+}
+.app-topbar {
+  background-color: var(--panel-bg);
+  border-color: var(--line);
+}
+
+html[data-glass="true"] .app-sidebar,
+html[data-glass="true"] .app-chat-root,
+html[data-glass="true"] .app-topbar,
+html[data-glass="true"] .panel,
+html[data-glass="true"] .app-glass {
+  backdrop-filter: blur(var(--ui-blur)) saturate(1.25);
+  -webkit-backdrop-filter: blur(var(--ui-blur)) saturate(1.25);
+}
+
+html[data-custom-theme="true"] .app-sidebar { background-color: var(--sidebar-bg) !important; border-color: var(--line) !important; }
+html[data-custom-theme="true"] .app-chat-root { background-color: var(--chat-bg) !important; }
+html[data-custom-theme="true"] .app-topbar { background-color: var(--panel-bg) !important; border-color: var(--line) !important; }
+html[data-custom-theme="true"] .panel { background-color: var(--panel-bg) !important; border-color: var(--line) !important; }
+html[data-custom-theme="true"] .field {
+  background-color: var(--panel-bg) !important;
+  border-color: var(--line) !important;
+}
+html[data-custom-theme="true"] .btn-primary,
+html[data-custom-theme="true"] html[data-finish="flat"] .btn-primary {
+  background-color: var(--btn-bg) !important;
+}
+html[data-custom-theme="true"] .btn-primary:hover {
+  background-color: var(--btn-hover) !important;
+}
+
+/* Hover + selected states follow the theme tokens, not hard-coded ink shades. */
+html[data-custom-theme="true"] .hover\:bg-ink-800:hover,
+html[data-custom-theme="true"] .hover\:bg-ink-800\/50:hover,
+html[data-custom-theme="true"] .hover\:bg-ink-800\/60:hover,
+html[data-custom-theme="true"] .hover\:bg-ink-800\/70:hover,
+html[data-custom-theme="true"] .hover\:bg-ink-750:hover,
+html[data-custom-theme="true"] .hover\:bg-ink-700:hover,
+html[data-custom-theme="true"] .group:hover .group-hover\:bg-ink-800\/60 {
+  background-color: var(--hover-surface) !important;
+}
+html[data-custom-theme="true"] [data-active="true"] {
+  background-color: var(--selected-surface) !important;
+  color: rgb(var(--fg)) !important;
+}
+html[data-custom-theme="true"] [data-active="true"] svg {
+  color: var(--accent-1) !important;
+}
+
+/* Radius control — every rounded component scales from --ui-radius. */
+html[data-custom-theme="true"] .rounded-lg { border-radius: calc(var(--ui-radius) * 0.65) !important; }
+html[data-custom-theme="true"] .rounded-xl { border-radius: calc(var(--ui-radius) * 0.85) !important; }
+html[data-custom-theme="true"] .rounded-2xl { border-radius: var(--ui-radius) !important; }
+html[data-custom-theme="true"] .rounded-3xl { border-radius: calc(var(--ui-radius) * 1.35) !important; }
+html[data-custom-theme="true"] .rounded-md { border-radius: calc(var(--ui-radius) * 0.4) !important; }
+
+/* Desktop window title bar (Electron): drag region + space for native controls. */
+.desktop-titlebar {
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 12px;
+  padding-right: calc(100vw - env(titlebar-area-width, 100vw) - env(titlebar-area-x, 0px) + 12px);
+  -webkit-app-region: drag;
+  user-select: none;
+  flex-shrink: 0;
+  background-color: var(--panel-bg);
+  border-bottom: 1px solid var(--line);
+  color: rgb(var(--muted));
+  font-size: 12px;
+}
+.desktop-titlebar button,
+.desktop-titlebar a {
+  -webkit-app-region: no-drag;
 }

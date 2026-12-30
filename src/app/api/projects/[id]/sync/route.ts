@@ -5,6 +5,7 @@ import {
   extractProjectFiles,
   writeProjectFile
 } from "@/lib/projects";
+import { captureProjectRevision } from "@/lib/project-server";
 
 export const dynamic = "force-dynamic";
 
@@ -75,13 +76,19 @@ export async function POST(request: NextRequest, { params }: Params) {
     saved.push({ path: written.path, size: written.size });
   }
 
+  let revision: number | null = null;
   if (saved.length > 0) {
     await supabase
       .from("projects")
       .update({ updated_at: new Date().toISOString() })
       .eq("id", id)
       .eq("user_id", user.id);
+    const rev = await captureProjectRevision(supabase, user.id, id, {
+      label: `AI saved ${saved.length} file${saved.length === 1 ? "" : "s"}`,
+      kind: "sync"
+    });
+    revision = rev?.revision ?? null;
   }
 
-  return NextResponse.json({ saved, count: saved.length, rejected });
+  return NextResponse.json({ saved, count: saved.length, rejected, revision });
 }

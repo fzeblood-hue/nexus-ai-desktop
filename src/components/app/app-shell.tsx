@@ -9,6 +9,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   Cpu,
   FolderKanban,
   LayoutDashboard,
@@ -22,19 +23,30 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plus,
   Scale,
   Search,
   Server,
   Settings,
+  Square,
   SquarePen,
   Trash2,
   X
 } from "lucide-react";
 import { NexusLogo } from "@/components/ui/logo";
 import { ChatView } from "@/components/chat/chat-view";
+import { DesktopTitlebar } from "@/components/app/desktop-titlebar";
+import { cancelChatSession, useChatSessions, type SessionStatus } from "@/lib/chat-sessions";
 import { createClient } from "@/lib/supabase/client";
 import { cn, formatRelative } from "@/lib/utils";
-import { saveUiPrefs, uiPrefsTouched, type UiPrefs } from "@/lib/ui-prefs";
+import {
+  getUiPrefs,
+  sanitizeSavedThemes,
+  sanitizeThemeTokens,
+  saveUiPrefs,
+  uiPrefsTouched,
+  type UiPrefs
+} from "@/lib/ui-prefs";
 import { applyTheme, notifyConversationsChanged, themeTouchedThisSession } from "@/lib/client-api";
 import { refreshLocalBackup, reconcileBackup } from "@/lib/backup-client";
 import { useAppActivity } from "@/lib/use-app-activity";
@@ -69,7 +81,6 @@ export function AppShell({
   const [collapsed, setCollapsed] = useState(false);
   const [conversations, setConversations] = useState<ConversationRow[]>([]);
   const [projects, setProjects] = useState<ProjectRow[]>([]);
-  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [showAllProjects, setShowAllProjects] = useState(false);
   const [movingId, setMovingId] = useState<string | null>(null);
@@ -85,6 +96,14 @@ export function AppShell({
   const undoTimer = useRef<number | null>(null);
   const [updateReady, setUpdateReady] = useState(false);
   const activity = useAppActivity();
+  const liveSessions = useChatSessions();
+  const workingByConversation = useMemo(() => {
+    const map = new Map<string, SessionStatus>();
+    for (const s of liveSessions) {
+      if (s.conversationId && s.working) map.set(s.conversationId, s);
+    }
+    return map;
+  }, [liveSessions]);
 
   // The desktop app / browser tab is a long-lived SPA: after a server rebuild the
   // open window would keep running the old bundle. Watch the server's build id
@@ -252,7 +271,19 @@ export function AppShell({
           const json = await res.json();
           const s = json?.settings;
           if (!cancelled && s && !uiPrefsTouched()) {
+            const local = getUiPrefs();
+            const tokens =
+              s.theme_tokens && typeof s.theme_tokens === "object"
+                ? sanitizeThemeTokens(s.theme_tokens, local.themeTokens)
+                : {
+                    ...local.themeTokens,
+                    primary: s.custom_accent || local.themeTokens.primary,
+                    background: s.custom_bg || local.themeTokens.background,
+                    panel: s.custom_surface || local.themeTokens.panel,
+                    text: s.custom_text || local.themeTokens.text
+                  };
             const prefs: UiPrefs = {
+              ...local,
               buttonFinish: s.button_finish,
               dockPlacement: s.dock_placement,
               accent: s.accent,
@@ -260,10 +291,12 @@ export function AppShell({
               soundsEnabled: s.sounds_enabled,
               soundVolume: s.sound_volume,
               customTheme: Boolean(s.custom_theme),
-              customAccent: s.custom_accent || "#8b5cf6",
-              customBg: s.custom_bg || "#07060b",
-              customSurface: s.custom_surface || "#0f0e17",
-              customText: s.custom_text || "#eceae5"
+              customAccent: tokens.primary,
+              customBg: tokens.background,
+              customSurface: tokens.panel,
+              customText: tokens.text,
+              themeTokens: sanitizeThemeTokens(tokens, local.themeTokens),
+              savedThemes: Array.isArray(s.saved_themes) ? sanitizeSavedThemes(s.saved_themes) : local.savedThemes
             };
             saveUiPrefs(prefs);
           }
@@ -300,14 +333,15 @@ export function AppShell({
       const mod = e.ctrlKey || e.metaKey;
       if (e.key === "Escape") {
         setOpen(false);
-        setSearchOpen(false);
         setProfileMenuOpen(false);
         setMovingId(null);
         setRenameId(null);
       }
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setSearchOpen(true);
+        const el = document.getElementById("sidebar-chat-search") as HTMLInputElement | null;
+        el?.focus();
+        el?.select();
       } else if (mod && e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         router.push("/chat");
@@ -546,6 +580,9 @@ export function AppShell({
 
   const renderConversation = (c: ConversationRow, index: number, nested = false) => {
     const currentProject = currentProjectFor(c);
+    const live = workingByConversation.get(c.id);
+    const isWorking = Boolean(live?.working);
+    const isCurrent = pathname === `/chat/${c.id}`;
     return (
       <li
         key={c.id}
@@ -575,27 +612,51 @@ export function AppShell({
         ) : (
           <Link
             href={`/chat/${c.id}`}
+            data-active={isCurrent ? "true" : undefined}
+            data-working={isWorking ? "true" : undefined}
             className={cn(
               "flex items-start gap-2 rounded-xl px-2.5 py-2 pr-[104px] text-[13px] transition-all duration-200",
               nested && "py-1.5 pr-[92px] text-[12px]",
-              pathname === `/chat/${c.id}`
+              isCurrent
                 ? "bg-violet-600/15 text-violet-100"
                 : "text-muted hover:bg-ink-800/70 hover:text-fg"
             )}
           >
-            <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-70" />
+            {isWorking ? (
+              <Spinner className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-300" />
+            ) : (
+              <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-70" />
+            )}
             <span className="min-w-0 flex-1">
               <span className="block truncate">{c.title}</span>
-              <span className="block text-[11px] text-muted/55">{formatRelative(c.updated_at)}</span>
+              {isWorking ? (
+                <span className="flex items-center gap-1.5 truncate text-[11px] font-medium text-violet-300">
+                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-violet-400" />
+                  <span className="truncate">{live?.label || "Working…"}</span>
+                </span>
+              ) : (
+                <span className="block text-[11px] text-muted/55">{formatRelative(c.updated_at)}</span>
+              )}
             </span>
           </Link>
         )}
         <div
           className={cn(
-            "absolute right-1.5 top-1.5 flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100",
-            (movingId === c.id || renameId === c.id) && "opacity-100"
+            "absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-lg bg-ink-900/85 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100",
+            (movingId === c.id || renameId === c.id || isWorking) && "opacity-100"
           )}
         >
+          {isWorking && (
+            <button
+              type="button"
+              onClick={() => cancelChatSession(c.id)}
+              className="rounded-md p-1 text-violet-200 transition hover:bg-violet-500/20 hover:text-white"
+              aria-label={`Stop ${c.title}`}
+              title="Stop this task"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+            </button>
+          )}
           {!c.archived && (
             <button
               type="button"
@@ -724,35 +785,13 @@ export function AppShell({
   }
 
   const sidebar = (
-    <div className="flex h-full w-[280px] flex-col border-r border-ink-700/50 bg-black">
-      {/* Brand + actions */}
+    <div className="app-sidebar flex h-full w-[280px] flex-col border-r border-ink-700/50 bg-[var(--sidebar-bg)]">
+      {/* Brand + collapse */}
       <div className="flex items-center justify-between px-4 pb-2 pt-4">
         <Link href="/dashboard" aria-label="Nexus AI dashboard" className="min-w-0">
           <NexusLogo />
         </Link>
         <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => setSearchOpen((v) => !v)}
-            className={cn(
-              "inline-flex h-8 w-8 items-center justify-center rounded-lg transition",
-              searchOpen
-                ? "bg-ink-800 text-fg"
-                : "text-muted hover:bg-ink-800/70 hover:text-fg"
-            )}
-            aria-label="Search chats and projects"
-            title="Search chats and projects"
-          >
-            <Search className="h-4 w-4" />
-          </button>
-          <Link
-            href="/settings"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted transition hover:bg-ink-800/70 hover:text-fg"
-            aria-label="Settings"
-            title="Settings (Ctrl+,)"
-          >
-            <Settings className="h-4 w-4" />
-          </Link>
           <button
             type="button"
             onClick={() => setSidebarCollapsed(true)}
@@ -773,30 +812,30 @@ export function AppShell({
         </div>
       </div>
 
-      {searchOpen && (
-        <div className="px-3 pb-1 pt-1 animate-fade-in">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted/60" />
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search chats and projects…"
-              className="w-full rounded-xl border border-ink-700/80 bg-ink-950/60 py-2 pl-8 pr-8 text-xs text-fg outline-none transition focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
-                aria-label="Clear search"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+      {/* Chat + project search — always available */}
+      <div className="px-3 pb-1 pt-1">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted/60" />
+          <input
+            id="sidebar-chat-search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search chats and projects… (Ctrl K)"
+            aria-label="Search chats and projects"
+            className="w-full rounded-xl border border-ink-700/80 bg-ink-950/60 py-2 pl-8 pr-8 text-xs text-fg outline-none transition focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/20"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery("")}
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+              aria-label="Clear search"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-      )}
+      </div>
 
       {/* New chat */}
       <div className="px-3 pt-2">
@@ -860,9 +899,17 @@ export function AppShell({
             <span className="flex items-center gap-1.5">
               <FolderKanban className="h-3 w-3" /> Projects
             </span>
-            <Link href="/projects" className="text-[10px] font-medium normal-case tracking-normal text-violet-300/80 hover:text-violet-200">
-              View all
-            </Link>
+            <span className="flex items-center gap-2 normal-case tracking-normal">
+              <Link
+                href="/projects?new=1"
+                className="inline-flex items-center gap-0.5 text-[10px] font-medium text-violet-300/90 hover:text-violet-200"
+              >
+                <Plus className="h-3 w-3" /> New project
+              </Link>
+              <Link href="/projects" className="text-[10px] font-medium text-muted/70 hover:text-fg">
+                View all
+              </Link>
+            </span>
           </p>
           {visibleProjects.length === 0 ? (
             <Link
@@ -877,18 +924,27 @@ export function AppShell({
               {visibleProjects.map((p) => {
                 const chats = projectConversations(p);
                 return (
-                  <li key={p.id} className="group/project">
+                  <li key={p.id} className="group/project relative">
                     <Link
                       href={`/chat?project=${p.id}`}
-                      className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-[12.5px] text-muted transition hover:bg-ink-800/60 hover:text-fg"
+                      data-active={pathname === `/projects/${p.id}` ? "true" : undefined}
+                      className="flex items-center gap-2 rounded-xl px-2.5 py-2 pr-8 text-[12.5px] text-muted transition hover:bg-ink-800/60 hover:text-fg"
                     >
                       <FolderKanban className="h-3.5 w-3.5 shrink-0 text-violet-400/80" />
                       <span className="min-w-0 flex-1 truncate">{p.name}</span>
                       {p.folder && (
-                        <span className="hidden max-w-[90px] truncate text-[10px] text-muted/45 group-hover/project:inline">
+                        <span className="hidden max-w-[90px] truncate text-[10px] text-muted/45 group-hover/project:hidden">
                           {p.folder}
                         </span>
                       )}
+                    </Link>
+                    <Link
+                      href={`/projects/${p.id}`}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-muted/60 opacity-0 transition hover:bg-ink-700 hover:text-violet-200 group-hover/project:opacity-100 focus:opacity-100"
+                      aria-label={`Open ${p.name} workspace`}
+                      title="Open project workspace"
+                    >
+                      <Code2 className="h-3.5 w-3.5" />
                     </Link>
                     {chats.length > 0 && (
                       <ul className="space-y-0.5 border-l border-ink-700/50 ml-4 pl-0.5">
@@ -978,7 +1034,7 @@ export function AppShell({
             <div className="origin-pop absolute inset-x-3 bottom-full z-40 mb-2 rounded-2xl border border-ink-700 bg-ink-900 p-1.5 shadow-2xl" role="menu">
               <div className="border-b border-ink-700/60 px-2.5 pb-2 pt-1.5">
                 <p className="truncate text-[12.5px] font-semibold text-fg">{user.name || "Account"}</p>
-                <p className="truncate text-[11px] text-muted/70">{user.email}</p>
+                <p className="truncate text-[11px] text-muted/70">Account settings</p>
               </div>
               <Link
                 href="/settings"
@@ -1054,7 +1110,11 @@ export function AppShell({
           )}
           <div className="min-w-0 flex-1">
             <p className="truncate text-[12.5px] font-medium">{user.name || "Account"}</p>
-            <p className="truncate text-[11px] text-muted/60">{user.email}</p>
+            <p className="truncate text-[11px] text-muted/60">
+              {liveSessions.filter((s) => s.working).length > 0
+                ? `${liveSessions.filter((s) => s.working).length} task${liveSessions.filter((s) => s.working).length === 1 ? "" : "s"} running`
+                : "Account settings"}
+            </p>
           </div>
           <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-muted/60 transition", profileMenuOpen && "rotate-180")} />
         </button>
@@ -1063,7 +1123,7 @@ export function AppShell({
   );
 
   const rail = (
-    <div className="hidden h-full w-[56px] flex-col items-center gap-2 border-r border-ink-700/50 bg-black py-4 lg:flex">
+    <div className="app-sidebar hidden h-full w-[56px] flex-col items-center gap-2 border-r border-ink-700/50 bg-[var(--sidebar-bg)] py-4 lg:flex">
       <button
         type="button"
         onClick={() => setSidebarCollapsed(false)}
@@ -1102,7 +1162,9 @@ export function AppShell({
   );
 
   return (
-    <div className="relative flex h-screen overflow-hidden bg-black">
+    <div className="relative flex h-screen flex-col overflow-hidden bg-[var(--app-bg)]">
+      <DesktopTitlebar />
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
       <aside className="relative z-10 hidden lg:block">{collapsed ? rail : sidebar}</aside>
 
       {open && (
@@ -1136,7 +1198,7 @@ export function AppShell({
             )}
           </>
         )}
-        <header className="relative z-10 flex items-center gap-3 border-b border-ink-700/50 bg-black px-4 py-3 lg:hidden">
+        <header className="app-topbar relative z-10 flex items-center gap-3 border-b border-ink-700/50 bg-[var(--panel-bg)] px-4 py-3 lg:hidden">
           <button
             type="button"
             onClick={() => setOpen(true)}
@@ -1207,6 +1269,7 @@ export function AppShell({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

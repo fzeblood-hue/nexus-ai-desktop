@@ -34,6 +34,14 @@ import {
   X
 } from "lucide-react";
 import { apiFetch, notifyConversationsChanged, setAppActivity } from "@/lib/client-api";
+import {
+  clearSession,
+  isSessionWorking,
+  registerSessionCancel,
+  reportSession,
+  useChatSessions,
+  type SessionStatus
+} from "@/lib/chat-sessions";
 import type { ChatMessage, MessageRow, PreferencesRow, PublicModel } from "@/lib/types";
 import { ArtifactPreview, RichMessage } from "@/components/chat/artifact";
 import { Spinner } from "@/components/ui/spinner";
@@ -359,23 +367,37 @@ function formatMsgTime(iso?: string): string {
 
 // Memoised so app-shell state changes (sidebar open, route changes) don't
 // re-render the whole chat tree — the chat only re-renders on its own state.
-export const ChatView = memo(function ChatView() {
+interface SessionProps {
+  /** Stable client key for this mounted session. */
+  sessionKey: string;
+  /** Conversation id this session was opened for, or null for a blank new chat. */
+  initialConversationId: string | null;
+  /** True when this session's conversation is the one currently on screen. */
+  active: boolean;
+  /** Called once the server assigns a conversation id to a brand-new chat. */
+  onConversationCreated: (sessionKey: string, cid: string) => void;
+  /** Start another blank chat without disturbing this session's in-flight work. */
+  onRequestNewChat: () => void;
+}
+
+/**
+ * One independent chat execution context. Every conversation mounts its own
+ * ChatSession and keeps its own messages, streaming stream, task and abort
+ * controller — switching chats only toggles which session is visible.
+ */
+const ChatSession = memo(function ChatSession({
+  sessionKey,
+  initialConversationId,
+  active,
+  onConversationCreated,
+  onRequestNewChat
+}: SessionProps) {
   const router = useRouter();
-  const pathname = usePathname();
   const searchParams = useSearchParams();
   const requestedModel = searchParams.get("model");
   const uiPrefs = useUiPrefs();
-
-  // Which conversation the URL asks for (/chat/<id>), or null for a new chat.
-  const routeId = (() => {
-    if (!pathname.startsWith("/chat/")) return null;
-    const raw = pathname.slice("/chat/".length).split("/")[0] ?? "";
-    try {
-      return raw ? decodeURIComponent(raw) : null;
-    } catch {
-      return raw || null;
-    }
-  })();
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
   const [models, setModels] = useState<PublicModel[]>([]);
   const [modelsLoaded, setModelsLoaded] = useState(false);
@@ -551,11 +573,7 @@ export const ChatView = memo(function ChatView() {
   const messagesRef = useRef<ChatMessage[]>([]);
   const sendRef = useRef<(overrideInput?: string, overrideAttachments?: Attachment[]) => Promise<void>>(async () => {});
   const voiceStartRef = useRef<(() => void) | null>(null);
-  const prevPathRef = useRef<string | undefined>(undefined);
-  const pathnameRef = useRef(pathname);
-  useEffect(() => {
-    pathnameRef.current = pathname;
-  }, [pathname]);
+  const stopRef = useRef<() => void>(() => {});
   const modelIdRef = useRef(modelId);
   useEffect(() => {
     modelIdRef.current = modelId;
@@ -584,26 +602,29 @@ export const ChatView = memo(function ChatView() {
   const busy = streaming || mediaBusy || agentBusy;
   const activityLabel = streaming ? "Thinking…" : mediaBusy ? "Generating…" : "Working…";
 
-  // Broadcast "AI is working" so the app shows a sign (pill in the top bar,
-  // window title and desktop taskbar) while a response streams or media builds.
+  // Publish this session's live state so the sidebar / manager can show active
+  // conversations, progress and a per-conversation cancel button.
   useEffect(() => {
-    if (!busy) {
-      setAppActivity(false);
-      return;
-    }
-    setAppActivity(true, activityLabel);
-    // only reset when the work actually stops (not on every label tweak)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy]);
+    registerSessionCancel(sessionKey, () => stopRef.current());
+    return () => clearSession(sessionKey);
+  }, [sessionKey]);
 
   useEffect(() => {
-    if (!busy) return;
-    setAppActivity(true, activityLabel);
-  }, [activityLabel, busy]);
-
-  useEffect(() => {
-    return () => setAppActivity(false);
-  }, []);
+    const working = busy || taskRunning;
+    reportSession(sessionKey, {
+      conversationId,
+      working,
+      label: streaming
+        ? "Responding…"
+        : mediaBusy
+          ? "Generating…"
+          : taskRunning
+            ? taskCurrentStep ?? "Working…"
+            : working
+              ? activityLabel
+              : ""
+    });
+  }, [sessionKey, conversationId, busy, taskRunning, streaming, mediaBusy, taskCurrentStep, activityLabel]);
 
   useEffect(() => {
     try {
@@ -850,11 +871,20 @@ export const ChatView = memo(function ChatView() {
               }
               const looksComplete = /<\/html>|<\/body>|<\/script>|<\/style>/i.test(html);
               if (looksComplete) {
-                for (let i = loaded.length - 1; i >= 0; i--) {
-                  if (loaded[i].id === saved.messageId && loaded[i].role === "assistant") {
-                    loaded[i] = { ...loaded[i], previewHtml: html, previewTitle: title };
-                    break;
+                // Server-assigned message ids differ from the client id used when
+                // the preview was attached, so fall back to the last assistant
+                // reply in this conversation when the exact id isn't found.
+                let target = loaded.findIndex((m) => m.id === saved.messageId && m.role === "assistant");
+                if (target < 0) {
+                  for (let i = loaded.length - 1; i >= 0; i--) {
+                    if (loaded[i].role === "assistant") {
+                      target = i;
+                      break;
+                    }
                   }
+                }
+                if (target >= 0) {
+                  loaded[target] = { ...loaded[target], previewHtml: html, previewTitle: title };
                 }
               }
             }
@@ -877,50 +907,22 @@ export const ChatView = memo(function ChatView() {
     [router, selectProject]
   );
 
-  // The chat stays mounted across navigation, so the URL drives which
-  // conversation is shown. A reply that's still building is never interrupted:
-  // navigation bounces back to the active conversation until it finishes.
+  // Each mounted session owns exactly one conversation: load it once on mount.
+  // Switching conversations is handled by the manager, which keeps this session
+  // alive (hidden) so in-flight generation and task state are never lost.
   useEffect(() => {
-    if (!modelsLoaded) return;
-    if (prevPathRef.current === pathname) return;
-    const prev = prevPathRef.current;
-    prevPathRef.current = pathname;
-    const current = conversationIdRef.current;
-
-    if (busyRef.current) {
-      if (routeId !== current) router.replace(current ? `/chat/${current}` : "/chat");
-      return;
-    }
-
-    if (routeId) {
-      if (routeId !== current) void openConversation(routeId);
-      return;
-    }
-
-    if (!pathname.startsWith("/chat")) return;
-
-    // New chat route: clear the old conversation when arriving from one.
-    if (prev !== undefined && current) {
-      chatEpochRef.current++;
-      conversationIdRef.current = null;
-      setConversationId(null);
-      setMessages([]);
-      setAttachments([]);
-      setError(null);
-      setProjectNote(null);
-      setMediaKind("chat");
-      setInput("");
-    }
-  }, [pathname, routeId, modelsLoaded, router, openConversation]);
+    if (initialConversationId) void openConversation(initialConversationId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // `?model=` links pick the model when the user lands on a new chat.
   useEffect(() => {
     if (!modelsLoaded || !requestedModel) return;
-    if (!pathname.startsWith("/chat")) return;
+    if (!active || initialConversationId) return;
     if (busyRef.current) return;
     const found = availableModels.find((m) => m.id === requestedModel);
     if (found) setModelId(found.id);
-  }, [modelsLoaded, requestedModel, availableModels, pathname]);
+  }, [modelsLoaded, requestedModel, availableModels, active, initialConversationId]);
 
   // A prompt queued from the dashboard composer: land on /chat, load its
   // attachments, switch to the chosen model and send it once.
@@ -931,7 +933,7 @@ export const ChatView = memo(function ChatView() {
   } | null>(null);
 
   useEffect(() => {
-    if (!modelsLoaded || pathname !== "/chat") return;
+    if (!modelsLoaded || !active || initialConversationId) return;
     if (loading || busy || uploading) return;
     const pending = takePendingChat();
     if (!pending) return;
@@ -966,7 +968,7 @@ export const ChatView = memo(function ChatView() {
       modelId: chosen ?? modelIdRef.current ?? null
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelsLoaded, pathname, loading, busy, uploading, availableModels]);
+  }, [modelsLoaded, active, initialConversationId, loading, busy, uploading, availableModels]);
 
   // Fire the queued send once the chosen model + attachments are committed
   // (one tick later so sendRef holds the fresh send closure with that model).
@@ -979,7 +981,7 @@ export const ChatView = memo(function ChatView() {
     const { prompt, attachments: files } = queuedSend;
     window.setTimeout(() => {
       if (epoch !== chatEpochRef.current) return;
-      if (pathnameRef.current !== "/chat") return;
+      if (!activeRef.current || initialConversationId) return;
       void sendRef.current(prompt, files);
     }, 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -987,7 +989,7 @@ export const ChatView = memo(function ChatView() {
 
   // Coming back to the chat tab: snap to the latest text if the user was pinned.
   useEffect(() => {
-    if (!pathname.startsWith("/chat")) return;
+    if (!active) return;
     if (!pinnedRef.current) return;
     const el = scrollRef.current;
     if (!el) return;
@@ -995,7 +997,7 @@ export const ChatView = memo(function ChatView() {
       el.scrollTop = el.scrollHeight;
     });
     return () => cancelAnimationFrame(raf);
-  }, [pathname]);
+  }, [active]);
 
   // Auto-scroll ONLY while the user is pinned to the bottom.
   useEffect(() => {
@@ -1167,7 +1169,7 @@ export const ChatView = memo(function ChatView() {
                 if (typeof cid === "string" && cid !== conversationIdRef.current) {
                   conversationIdRef.current = cid;
                   setConversationId(cid);
-                  window.history.replaceState(null, "", `/chat/${cid}`);
+                  onConversationCreated(sessionKey, cid);
                   notifyConversationsChanged();
                 }
                 // Server switched to the next best model mid-reply (token cap / failure).
@@ -1235,6 +1237,12 @@ export const ChatView = memo(function ChatView() {
           }
         }
 
+        // An empty completion (relay hiccup / provider returned no tokens) must
+        // never render as a blank "No content" reply — tell the user what to do.
+        if (!full.trim() && !controller.signal.aborted) {
+          full = "The model returned an empty response. Press Regenerate, or pick another model from the selector.";
+          updateAssistant(full);
+        }
         resultText = full;
         if (speechStreamRef.current) speechStreamRef.current.end();
         if (full) notifyConversationsChanged();
@@ -1307,7 +1315,7 @@ export const ChatView = memo(function ChatView() {
       }
       return resultText;
     },
-    [modelId, mode, think, autoContinue, desktopReady, controlMode]
+    [modelId, mode, think, autoContinue, desktopReady, controlMode, onConversationCreated, sessionKey]
   );
 
   const requestToolApproval = useCallback((call: NexusToolCall) => {
@@ -1432,7 +1440,7 @@ export const ChatView = memo(function ChatView() {
         const read = await runBuiltinTool({ tool: "read_project_file", args: { path: entry, full: true } });
         if (read.ok !== true || typeof read.text !== "string" || read.text.trim().length < 60) return;
         const html = read.text;
-        if (!/<[a-z][\s>]/i.test(html)) return;
+        if (!/<[a-z][a-z0-9-]*[\s>/]/i.test(html)) return;
         const tm =
           html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
         const title =
@@ -2573,6 +2581,7 @@ export const ChatView = memo(function ChatView() {
     mediaAbortRef.current?.abort();
     taskAbortRef.current?.abort();
   };
+  stopRef.current = stop;
 
   // Resume an unfinished task from persistent memory through the task engine.
   const resumeTask = useCallback(
@@ -3390,19 +3399,10 @@ export const ChatView = memo(function ChatView() {
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   };
 
+  // A new chat never interrupts running work: the manager opens a fresh blank
+  // session while this one keeps generating in the background.
   const newChat = () => {
-    if (conversationId && !busy) {
-      router.push("/chat");
-    } else if (!busy) {
-      chatEpochRef.current++;
-      conversationIdRef.current = null;
-      setConversationId(null);
-      setMessages([]);
-      setInput("");
-      setAttachments([]);
-      setError(null);
-      setMediaKind("chat");
-    }
+    onRequestNewChat();
   };
 
   // Keep the latest send function + message list reachable from voice callbacks.
@@ -3551,7 +3551,7 @@ export const ChatView = memo(function ChatView() {
 
   return (
     <div
-      className="relative flex h-full min-h-0 flex-col"
+      className="app-chat-root relative flex h-full min-h-0 flex-col"
       onPaste={(e) => {
         if (e.defaultPrevented) return; // already handled by the textarea's onPaste
         if (mediaKind !== "chat") return;
@@ -4148,12 +4148,15 @@ export const ChatView = memo(function ChatView() {
                                 <RichMessage
                                   content={shown}
                                   artifacts={!(busy && m.id === lastAssistantId)}
+                                  projectSrc={projectId ? `/api/projects/${projectId}/preview/` : undefined}
                                 />
                               )}
                               {m.previewHtml && !(busy && m.id === lastAssistantId) && (
                                 <ArtifactPreview
                                   html={m.previewHtml}
                                   title={m.previewTitle ?? "Interactive preview"}
+                                  projectSrc={projectId ? `/api/projects/${projectId}/preview/` : undefined}
+                                  workspaceHref={projectId ? `/projects/${projectId}` : undefined}
                                 />
                               )}
                             </div>
@@ -4163,11 +4166,14 @@ export const ChatView = memo(function ChatView() {
                             <RichMessage
                               content={shown}
                               artifacts={!(busy && m.id === lastAssistantId)}
+                              projectSrc={projectId ? `/api/projects/${projectId}/preview/` : undefined}
                             />
                             {m.previewHtml && !(busy && m.id === lastAssistantId) && (
                               <ArtifactPreview
                                 html={m.previewHtml}
                                 title={m.previewTitle ?? "Interactive preview"}
+                                projectSrc={projectId ? `/api/projects/${projectId}/preview/` : undefined}
+                                workspaceHref={projectId ? `/projects/${projectId}` : undefined}
                               />
                             )}
                           </div>
@@ -4934,6 +4940,159 @@ export const ChatView = memo(function ChatView() {
           </div>
         </div>
       )}
+    </div>
+  );
+});
+
+interface MountedSession {
+  key: string;
+  initialConversationId: string | null;
+  createdAt: number;
+}
+
+const MAX_MOUNTED_SESSIONS = 10;
+
+/**
+ * Conversation manager. Every conversation gets its own mounted, independent
+ * ChatSession (own messages, stream, agent/task state and AbortController).
+ * Switching chats only changes which session is visible, so background replies
+ * and tasks keep running and never interrupt each other.
+ */
+export const ChatView = memo(function ChatView() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const onChatRoute = pathname === "/chat" || pathname.startsWith("/chat/");
+  const routeId = (() => {
+    if (!pathname.startsWith("/chat/")) return null;
+    const raw = pathname.slice("/chat/".length).split("/")[0] ?? "";
+    try {
+      return raw ? decodeURIComponent(raw) : null;
+    } catch {
+      return raw || null;
+    }
+  })();
+
+  const [sessions, setSessions] = useState<MountedSession[]>([]);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const activeKeyRef = useRef<string | null>(null);
+  const keyByConversation = useRef(new Map<string, string>());
+  const convByKey = useRef(new Map<string, string>());
+  const newKeyRef = useRef<string | null>(null);
+  const seqRef = useRef(0);
+  const liveSessions = useChatSessions();
+
+  const makeKey = useCallback(() => `session-${Date.now().toString(36)}-${++seqRef.current}`, []);
+
+  // Route → visible session. Unknown conversations mount a fresh session; /chat
+  // mounts a fresh blank one (reusing the current blank until it gets an id).
+  useEffect(() => {
+    if (!onChatRoute) return;
+    let targetKey: string | null = null;
+    if (routeId) {
+      let key = keyByConversation.current.get(routeId);
+      if (!key) {
+        key = makeKey();
+        keyByConversation.current.set(routeId, key);
+        convByKey.current.set(key, routeId);
+        setSessions((prev) => [...prev, { key: key as string, initialConversationId: routeId, createdAt: Date.now() }]);
+      }
+      targetKey = key;
+    } else {
+      if (!newKeyRef.current) {
+        const key = makeKey();
+        newKeyRef.current = key;
+        setSessions((prev) => [...prev, { key, initialConversationId: null, createdAt: Date.now() }]);
+        targetKey = key;
+      } else {
+        targetKey = newKeyRef.current;
+      }
+    }
+    activeKeyRef.current = targetKey;
+    setActiveKey(targetKey);
+
+    // Cap mounted sessions, never unmounting the active or still-working ones.
+    setSessions((prev) => {
+      if (prev.length <= MAX_MOUNTED_SESSIONS) return prev;
+      const dropCount = prev.length - MAX_MOUNTED_SESSIONS;
+      const dropped: string[] = [];
+      for (const s of prev) {
+        if (dropped.length >= dropCount) break;
+        if (s.key === activeKeyRef.current || isSessionWorking(s.key)) continue;
+        dropped.push(s.key);
+      }
+      if (dropped.length === 0) return prev;
+      for (const key of dropped) {
+        const cid = convByKey.current.get(key);
+        if (cid && keyByConversation.current.get(cid) === key) keyByConversation.current.delete(cid);
+        convByKey.current.delete(key);
+        if (newKeyRef.current === key) newKeyRef.current = null;
+      }
+      return prev.filter((s) => !dropped.includes(s.key));
+    });
+  }, [onChatRoute, routeId, makeKey]);
+
+  // A brand-new chat received its server id: bind it to the same mounted session
+  // (so the in-flight stream is untouched) and point the URL at it.
+  const handleConversationCreated = useCallback(
+    (sessionKey: string, cid: string) => {
+      const prevCid = convByKey.current.get(sessionKey);
+      if (prevCid && prevCid !== cid && keyByConversation.current.get(prevCid) === sessionKey) {
+        keyByConversation.current.delete(prevCid);
+      }
+      keyByConversation.current.set(cid, sessionKey);
+      convByKey.current.set(sessionKey, cid);
+      if (newKeyRef.current === sessionKey) newKeyRef.current = null;
+      if (activeKeyRef.current === sessionKey) {
+        router.replace(`/chat/${cid}`, { scroll: false });
+      }
+    },
+    [router]
+  );
+
+  // "New chat" always opens a fresh blank session; whatever is running stays
+  // alive in the background and stays reachable from the sidebar.
+  const handleRequestNewChat = useCallback(() => {
+    if (routeId) {
+      router.push("/chat");
+      return;
+    }
+    const key = makeKey();
+    newKeyRef.current = key;
+    setSessions((prev) => [...prev, { key, initialConversationId: null, createdAt: Date.now() }]);
+    activeKeyRef.current = key;
+    setActiveKey(key);
+  }, [routeId, router, makeKey]);
+
+  // Bridge aggregate session activity to the window title / desktop taskbar.
+  const working = liveSessions.filter((s: SessionStatus) => s.working);
+  const anyWorking = working.length > 0;
+  const workingLabel = working[0]?.label || "Working…";
+  useEffect(() => {
+    setAppActivity(anyWorking, workingLabel);
+  }, [anyWorking, workingLabel]);
+  useEffect(() => () => setAppActivity(false), []);
+
+  return (
+    <div className="relative h-full min-h-0">
+      {sessions.map((s) => {
+        const isActive = s.key === activeKey && onChatRoute;
+        return (
+          <div
+            key={s.key}
+            className="h-full min-h-0"
+            style={{ display: isActive ? "block" : "none" }}
+            aria-hidden={!isActive}
+          >
+            <ChatSession
+              sessionKey={s.key}
+              initialConversationId={s.initialConversationId}
+              active={isActive}
+              onConversationCreated={handleConversationCreated}
+              onRequestNewChat={handleRequestNewChat}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 });

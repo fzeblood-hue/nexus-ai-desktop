@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { sanitizeSavedThemes, sanitizeThemeTokens } from "@/lib/ui-prefs";
 
 export const dynamic = "force-dynamic";
 
@@ -24,7 +25,9 @@ const DEFAULTS = {
   custom_accent: "#8b5cf6",
   custom_bg: "#07060b",
   custom_surface: "#0f0e17",
-  custom_text: "#eceae5"
+  custom_text: "#eceae5",
+  theme_tokens: null,
+  saved_themes: []
 };
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
@@ -146,6 +149,19 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "custom_text must be a #rrggbb colour" }, { status: 400 });
     }
     updates.custom_text = body.custom_text.toLowerCase();
+  }
+
+  if (body.theme_tokens !== undefined) {
+    if (!body.theme_tokens || typeof body.theme_tokens !== "object" || Array.isArray(body.theme_tokens)) {
+      return NextResponse.json({ error: "theme_tokens must be an object" }, { status: 400 });
+    }
+    updates.theme_tokens = sanitizeThemeTokens(body.theme_tokens);
+  }
+  if (body.saved_themes !== undefined) {
+    if (!Array.isArray(body.saved_themes)) {
+      return NextResponse.json({ error: "saved_themes must be an array" }, { status: 400 });
+    }
+    updates.saved_themes = sanitizeSavedThemes(body.saved_themes);
   }
 
   if (Object.keys(updates).length === 0) {

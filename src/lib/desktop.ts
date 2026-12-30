@@ -49,7 +49,9 @@ export interface NexusDesktopBridge {
   platform: string;
   versions: { electron: string; chrome: string; node: string };
   invoke(tool: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
-  window(action: "minimize" | "maximize" | "close"): Promise<boolean>;
+  window(
+    action: "minimize" | "maximize" | "unmaximize" | "close" | "toggle-fullscreen" | "fullscreen" | "state"
+  ): Promise<boolean | { maximized?: boolean; fullscreen?: boolean }>;
   /** Opens the system browser at /login?desktop=1 so sign-in hands back via nexus:// */
   openBrowserSignIn?(next?: string): Promise<{ ok: boolean; url?: string; error?: string }>;
   /** Opens the in-app server setup window (change the Nexus server URL). */

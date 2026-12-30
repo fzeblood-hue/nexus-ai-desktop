@@ -302,6 +302,64 @@ alter table public.obliterated_settings add column if not exists custom_accent t
 alter table public.obliterated_settings add column if not exists custom_bg text not null default '#07060b';
 alter table public.obliterated_settings add column if not exists custom_surface text not null default '#0f0e17';
 alter table public.obliterated_settings add column if not exists custom_text text not null default '#eceae5';
+alter table public.obliterated_settings add column if not exists theme_tokens jsonb;
+alter table public.obliterated_settings add column if not exists saved_themes jsonb not null default '[]'::jsonb;
+
+-- ---------------------------------------------------------------------
+-- Project revisions, build history and workspace settings
+-- ---------------------------------------------------------------------
+alter table public.projects add column if not exists settings jsonb not null default '{}'::jsonb;
+
+create table if not exists public.project_revisions (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  revision integer not null default 1,
+  label text not null default '',
+  kind text not null default 'save',
+  snapshot jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+create index if not exists project_revisions_project_idx on public.project_revisions (project_id, revision desc);
+create index if not exists project_revisions_user_idx on public.project_revisions (user_id);
+
+create table if not exists public.project_builds (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  command text not null default '',
+  exit_code integer,
+  ok boolean not null default false,
+  stdout text not null default '',
+  stderr text not null default '',
+  duration_ms integer not null default 0,
+  created_at timestamptz not null default now()
+);
+create index if not exists project_builds_project_idx on public.project_builds (project_id, created_at desc);
+create index if not exists project_builds_user_idx on public.project_builds (user_id);
+
+alter table public.project_revisions enable row level security;
+alter table public.project_builds enable row level security;
+
+drop policy if exists "project_revisions_all_own" on public.project_revisions;
+create policy "project_revisions_all_own" on public.project_revisions
+  for all using (
+    auth.uid() = user_id
+    and exists (select 1 from public.projects p where p.id = project_revisions.project_id and p.user_id = auth.uid())
+  ) with check (
+    auth.uid() = user_id
+    and exists (select 1 from public.projects p where p.id = project_revisions.project_id and p.user_id = auth.uid())
+  );
+
+drop policy if exists "project_builds_all_own" on public.project_builds;
+create policy "project_builds_all_own" on public.project_builds
+  for all using (
+    auth.uid() = user_id
+    and exists (select 1 from public.projects p where p.id = project_builds.project_id and p.user_id = auth.uid())
+  ) with check (
+    auth.uid() = user_id
+    and exists (select 1 from public.projects p where p.id = project_builds.project_id and p.user_id = auth.uid())
+  );
 
 alter table public.obliterated_settings enable row level security;
 
