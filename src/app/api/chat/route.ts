@@ -14,6 +14,12 @@ import {
   isModelAvailable,
   isRelayed,
   fallbackModels,
+  freeAccessFor,
+  isBlockedInFreeMode,
+  isOllamaServerConfigured,
+  ollamaModelDef,
+  publicModelList,
+  sanitizeOllamaTag,
   type ModelDef
 } from "@/lib/providers/registry";
 import { streamModel } from "@/lib/providers/adapters";
@@ -21,6 +27,7 @@ import { buildSystemPrompt } from "@/lib/instructions";
 import { projectDir } from "@/lib/projects";
 import { titleFromMessage } from "@/lib/utils";
 import { detectConversationIntent, isSubstantiallySimilar } from "@/lib/repetition";
+import { pickBestFreeModel, type SelectableModel } from "@/lib/model-select";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -51,17 +58,113 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  const modelId = body.model;
-  if (!isValidModel(modelId)) {
+  const requestedModelId = body.model;
+  if (!isValidModel(requestedModelId)) {
     return NextResponse.json({ error: "Unknown model" }, { status: 400 });
   }
-  const modelDef = getModel(modelId)!;
-  if (!isModelAvailable(modelDef)) {
+  const requestedDef = getModel(requestedModelId)!;
+
+  // FREE MODE + auto free selection are stored per-account and enforced here —
+  // never trusted from the client.
+  const { data: prefsRow } = await supabase
+    .from("user_preferences")
+    .select("free_mode, auto_free_select, free_model_preference, local_model_preference")
+    .eq("user_id", user.id)
+    .maybeSingle();
+  const freeMode = prefsRow?.free_mode === true;
+  const autoFreeSelect = prefsRow?.auto_free_select === true;
+  const preferredFree = typeof prefsRow?.free_model_preference === "string" ? prefsRow.free_model_preference : null;
+  const preferredLocalTag = sanitizeOllamaTag(String(prefsRow?.local_model_preference ?? ""));
+  const localOllamaBridge = body.localOllama === true;
+  const localHandshake = body.localHandshake === true;
+
+  // Local Ollama tags installed on the user's desktop (client-reported; only
+  // ever used when the desktop bridge is present and valid tags are enforced).
+  const reportedLocalTags: string[] = [];
+  if (localOllamaBridge && Array.isArray(body.localModels)) {
+    for (const raw of body.localModels.slice(0, 40)) {
+      const tag = sanitizeOllamaTag(String(raw ?? ""));
+      if (tag && !reportedLocalTags.includes(tag)) reportedLocalTags.push(tag);
+    }
+  }
+
+  const selectable: SelectableModel[] = publicModelList().map((m) => ({
+    id: m.id,
+    provider: m.provider,
+    name: m.name,
+    capabilities: m.capabilities,
+    available: m.available,
+    free: m.free
+  }));
+  if (localOllamaBridge || isOllamaServerConfigured()) {
+    for (const tag of reportedLocalTags) {
+      const def = ollamaModelDef(tag);
+      if (!def) continue;
+      selectable.push({
+        id: def.id,
+        provider: "ollama",
+        name: def.name,
+        capabilities: def.capabilities,
+        available: true,
+        local: true,
+        free: freeAccessFor(def)
+      });
+    }
+  }
+
+  let modelDef: ModelDef = requestedDef;
+  let autoSwitched = false;
+  let autoNote = "";
+  const canUseModel = (m: ModelDef): boolean =>
+    isModelAvailable(m) || (m.provider === "ollama" && localOllamaBridge);
+
+  if (autoFreeSelect && (isBlockedInFreeMode(requestedDef) && freeMode || !canUseModel(requestedDef))) {
+    const localOverride =
+      preferredLocalTag && reportedLocalTags.includes(preferredLocalTag)
+        ? `ollama:${preferredLocalTag}`
+        : null;
+    const pick = pickBestFreeModel(selectable, {
+      requiresTools: body.desktop === true,
+      preferredFree,
+      preferLocal: Boolean(preferredLocalTag),
+      override: localOverride
+    });
+    if (pick && pick.id !== requestedDef.id) {
+      modelDef = getModel(pick.id)!;
+      autoSwitched = true;
+      autoNote = `Auto-selected free model ${modelDef.name}`;
+    }
+  }
+
+  if (freeMode && isBlockedInFreeMode(modelDef)) {
+    const alternatives = selectable
+      .filter((m) => m.available && m.free?.blockedInFreeMode === false)
+      .slice(0, 4)
+      .map((m) => ({ id: m.id, name: m.name, badge: m.free?.badge }));
+    return NextResponse.json(
+      {
+        error: `FREE MODE is on — ${modelDef.name} would use paid (or trial-credit) inference, so Nexus blocked the request. Pick a free model or turn FREE MODE off in Settings → Free Models.`,
+        code: "FREE_MODE_BLOCKED",
+        model: modelDef.id,
+        alternatives
+      },
+      { status: 403 }
+    );
+  }
+
+  if (!canUseModel(modelDef)) {
+    if (modelDef.provider === "ollama") {
+      return NextResponse.json(
+        { error: `${modelDef.name} runs locally through Ollama. Start Ollama on this computer and open Nexus in the desktop app (or configure OLLAMA_BASE_URL on a self-hosted server).` },
+        { status: 503 }
+      );
+    }
     return NextResponse.json(
       { error: `${modelDef.name} is not configured on this server.` },
       { status: 503 }
     );
   }
+  const model = modelDef;
 
   const messages = sanitizeMessages(body.messages);
   if (!messages || messages[messages.length - 1]?.role !== "user") {
@@ -249,6 +352,30 @@ export async function POST(request: NextRequest) {
     systemPrompt += `\n\n${body.taskContext.trim().slice(0, 8000)}`;
   }
 
+  // Local Ollama models running on the user's desktop: the server cannot reach
+  // the user's localhost, so it persists the turn context and hands the
+  // prepared system prompt back to the desktop bridge for local streaming.
+  if (modelDef.provider === "ollama" && !isOllamaServerConfigured()) {
+    if (!localHandshake) {
+      return NextResponse.json(
+        { error: "Local Ollama models must be run through the desktop app bridge (localHandshake)." },
+        { status: 400 }
+      );
+    }
+    return NextResponse.json({
+      local: true,
+      conversationId,
+      model: modelDef.id,
+      ollamaTag: modelDef.ollamaTag ?? modelDef.id.replace(/^ollama:/, ""),
+      systemPrompt,
+      maxTokens,
+      temperature: temperature ?? null,
+      autoSelected: autoSwitched,
+      requestedModel: autoSwitched ? requestedModelId : undefined,
+      autoNote: autoNote || undefined
+    });
+  }
+
   // 6b. Fit the history inside the model's real context window. Relayed models
   // hit keyless endpoints with as little as a 32k-token window, so a long build
   // session would otherwise 400 with "maximum context length exceeded".
@@ -311,7 +438,17 @@ export async function POST(request: NextRequest) {
         }
       };
 
-      send({ type: "meta", conversationId: resolvedConversationId, model: modelDef.id });
+      send({
+        type: "meta",
+        conversationId: resolvedConversationId,
+        model: modelDef.id,
+        ...(autoSwitched
+          ? { switched: true, autoSelected: true, requestedModel: requestedModelId, autoNote: autoNote || undefined }
+          : {})
+      });
+      if (autoSwitched) {
+        send({ type: "status", message: `${autoNote} (FREE MODE / automatic free selection).` });
+      }
 
       let assistantText = "";
       let reasoningStartedAt = 0;
@@ -357,7 +494,11 @@ export async function POST(request: NextRequest) {
       // before writing anything, switch to the next best available model and let
       // it pick up exactly where the previous one stopped. Up to 4 hand-offs.
       const MAX_CONTINUATIONS = autoContinue ? 4 : 0;
-      const fallbacks = fallbackModels(modelDef.id).slice(0, 4);
+      // Never let a fallback (or hand-off) leave the free tier: a free model or
+      // a FREE MODE session must not silently land on paid API credits.
+      const fallbacks = fallbackModels(modelDef.id, {
+        freeOnly: freeMode || !isBlockedInFreeMode(modelDef)
+      }).slice(0, 4);
       let activeModel = modelDef;
       let fallbackIdx = 0;
       let convoMessages = fittedMessages;

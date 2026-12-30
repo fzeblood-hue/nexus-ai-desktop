@@ -17,6 +17,12 @@ export async function* streamModel(req: StreamRequest): AsyncGenerator<StreamChu
     return;
   }
 
+  // Local Ollama models are plain OpenAI-compatible endpoints on localhost.
+  if (modelDef.provider === "ollama") {
+    yield* streamOpenAI(modelDef, req);
+    return;
+  }
+
   // No direct provider key (or the keyless free model) → relay through the
   // pool of keyless gateways with automatic failover.
   if (modelDef.provider === "free" || isRelayed(modelDef)) {

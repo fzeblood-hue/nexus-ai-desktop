@@ -61,10 +61,34 @@ const PROVIDER_NAMES: Record<string, string> = {
   qwen: "Qwen",
   cohere: "Cohere",
   perplexity: "Perplexity",
-  groq: "Groq"
+  groq: "Groq",
+  nvidia: "NVIDIA NIM",
+  huggingface: "Hugging Face",
+  ollama: "Ollama (Local)"
 };
 
-const PROVIDER_ORDER = ["free", "openai", "anthropic", "google", "xai", "deepseek", "mistral", "meta", "qwen", "perplexity", "groq", "cohere"];
+const PROVIDER_ORDER = ["free", "ollama", "google", "nvidia", "huggingface", "openai", "anthropic", "xai", "deepseek", "mistral", "meta", "qwen", "perplexity", "groq", "cohere"];
+
+/** Badge colors for the honest free-access classification. */
+export function freeBadgeClass(badge: string | undefined): string {
+  switch (badge) {
+    case "free":
+      return "border-emerald-500/50 bg-emerald-500/15 text-emerald-300";
+    case "free-local":
+      return "border-sky-500/50 bg-sky-500/15 text-sky-300";
+    case "free-limited":
+      return "border-amber-500/50 bg-amber-500/15 text-amber-300";
+    case "free-trial":
+      return "border-fuchsia-500/50 bg-fuchsia-500/15 text-fuchsia-300";
+    default:
+      return "border-ink-600 bg-ink-800 text-muted";
+  }
+}
+
+export function freeBadgeLabel(model: PublicModel): string | null {
+  if (!model.free) return null;
+  return model.free.label;
+}
 
 export function providerName(id: string): string {
   if (PROVIDER_NAMES[id]) return PROVIDER_NAMES[id];
@@ -202,6 +226,9 @@ export function ModelPicker({
     if (favorites.some((id) => models.some((m) => m.id === id))) {
       list.push({ id: "favorites", label: "Favorites" });
     }
+    if (models.some((m) => m.free && m.free.badge !== "paid")) {
+      list.push({ id: "__free", label: "Free" });
+    }
     for (const p of providerIds) list.push({ id: p, label: providerName(p) });
     return list;
   }, [favorites, models, providerIds]);
@@ -210,7 +237,8 @@ export function ModelPicker({
     const q = query.trim().toLowerCase();
     return models.filter((m) => {
       if (tab === "favorites" && !favorites.includes(m.id)) return false;
-      if (tab !== "all" && tab !== "favorites" && m.provider !== tab) return false;
+      if (tab === "__free" && (!m.free || m.free.badge === "paid")) return false;
+      if (tab !== "all" && tab !== "favorites" && tab !== "__free" && m.provider !== tab) return false;
       if (!q) return true;
       const hay = `${m.name} ${m.id} ${providerName(m.provider)} ${m.description ?? ""}`.toLowerCase();
       return q.split(/\s+/).every((part) => hay.includes(part));
@@ -434,6 +462,11 @@ export function ModelPicker({
                     )}
                   >
                     <span className="min-w-0 truncate text-[13px] font-medium text-fg">{m.name}</span>
+                    {m.free && m.free.badge !== "paid" && (
+                      <span className={cn("shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-semibold tracking-wide", freeBadgeClass(m.free.badge))}>
+                        {m.free.label}
+                      </span>
+                    )}
                     <span className="shrink-0 text-[11px] text-muted/70">
                       {m.available ? suffix : "not configured"}
                     </span>

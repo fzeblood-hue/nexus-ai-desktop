@@ -199,7 +199,11 @@ const TABLE_DEFAULTS: Record<string, LocalRow> = {
     default_provider: null,
     theme: "dark",
     email_notifications: false,
-    product_updates: true
+    product_updates: true,
+    free_mode: false,
+    free_model_preference: null,
+    local_model_preference: null,
+    auto_free_select: false
   },
   custom_instructions: {
     about_you: "",
@@ -233,7 +237,8 @@ const TABLE_DEFAULTS: Record<string, LocalRow> = {
   },
   projects: { name: "Untitled project", description: "", conversation_id: null, settings: {} },
   project_revisions: {},
-  project_builds: {}
+  project_builds: {},
+  model_capability_checks: {}
 };
 
 const NO_ID_TABLES = new Set(["profiles", "user_preferences", "custom_instructions", "obliterated_settings"]);
@@ -429,7 +434,9 @@ class LocalQueryBuilder implements PromiseLike<{ data: unknown; error: null | { 
         writeDb(db);
       }
 
-      const projected = rows.map((r) => project(r, this.action === "select" ? this.cols : this.cols));
+      // Rows persisted before a column was added still read back with the
+      // current defaults, so new preference fields behave like they exist.
+      const projected = rows.map((r) => project(this.action === "select" ? { ...defaults, ...r } : r, this.cols));
       if (this.mode === "single") {
         if (projected.length !== 1) {
           return { data: null, error: { message: "Expected a single row" } };
@@ -554,7 +561,7 @@ export function createLocalServerClient() {
           if (db.users.length === before) return { error: { message: "User not found" } };
           db.sessions = db.sessions.filter((s) => s.user_id !== id);
           db.profiles = db.profiles.filter((r) => r.id !== id);
-          for (const table of ["user_preferences", "custom_instructions", "conversations", "messages", "favorite_models", "uploaded_files", "obliterated_settings", "projects", "project_files"] as const) {
+          for (const table of ["user_preferences", "custom_instructions", "conversations", "messages", "favorite_models", "uploaded_files", "obliterated_settings", "projects", "project_files", "project_revisions", "project_builds", "model_capability_checks"] as const) {
             db[table] = db[table].filter((r) => r.user_id !== id);
           }
           writeDb(db);

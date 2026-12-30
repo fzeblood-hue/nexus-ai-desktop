@@ -16,6 +16,7 @@ import {
   FolderKanban,
   FolderOpen,
   FolderPlus,
+  Gift,
   MessageSquarePlus,
   Mic,
   MonitorDown,
@@ -107,6 +108,8 @@ import {
 } from "@/lib/voice";
 import { compressImageFile } from "@/lib/image";
 import { takePendingChat, type PendingAttachment } from "@/lib/pending-chat";
+import { looksLikeComputerControlRequest, modelBlockedInFreeMode } from "@/lib/model-select";
+import type { CapabilityReport } from "@/lib/capabilities";
 
 interface Attachment {
   id: string;
@@ -420,6 +423,25 @@ const ChatSession = memo(function ChatSession({
   const [mediaBusy, setMediaBusy] = useState(false);
   const [, setWaitNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // FREE MODE / free-model state + verified capability cache.
+  const [prefs, setPrefs] = useState<PreferencesRow | null>(null);
+  const [capabilities, setCapabilities] = useState<Record<string, CapabilityReport>>({});
+  const capabilitiesRef = useRef<Record<string, CapabilityReport>>({});
+  const [localOllamaTags, setLocalOllamaTags] = useState<string[]>([]);
+  const localOllamaTagsRef = useRef<string[]>([]);
+  const [freeBlocked, setFreeBlocked] = useState<{
+    message: string;
+    model: string | null;
+    alternatives: { id: string; name: string; badge?: string }[];
+  } | null>(null);
+  const [ccNotice, setCcNotice] = useState<{
+    kind: "info" | "warn";
+    text: string;
+    recommendedId?: string;
+    recommendedName?: string;
+    previousModelId?: string;
+    previousName?: string;
+  } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<Record<string, "up" | "down">>({});
@@ -770,26 +792,56 @@ const ChatSession = memo(function ChatSession({
     }
   };
 
-  // Load models + preferences + (optionally) the conversation.
+  // Load models + preferences + local Ollama tags + capability cache.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [modelsRes, prefsRes] = await Promise.all([
-          apiFetch<{ models: PublicModel[] }>("/api/models"),
-          apiFetch<{ preferences: PreferencesRow }>("/api/preferences")
+        // Discover local Ollama models first so they show up with full metadata.
+        let localTags: string[] = [];
+        try {
+          const bridge = typeof window !== "undefined" ? window.nexusDesktop?.ollama : undefined;
+          if (bridge) {
+            const st = await bridge.status();
+            localTags = (st.models ?? []).map((m) => m.name);
+          } else {
+            const r = await apiFetch<{ status: { models?: { name: string }[] } }>("/api/ollama");
+            localTags = (r.status?.models ?? []).map((m) => m.name);
+          }
+        } catch {
+          // Ollama status is best-effort
+        }
+        localOllamaTagsRef.current = localTags;
+        const qs = localTags.length ? `?ollama=${encodeURIComponent(localTags.join(","))}` : "";
+        const [modelsRes, prefsRes, capsRes] = await Promise.all([
+          apiFetch<{ models: PublicModel[] }>(`/api/models${qs}`),
+          apiFetch<{ preferences: PreferencesRow }>("/api/preferences"),
+          apiFetch<{ reports: CapabilityReport[] }>("/api/capabilities").catch(() => ({ reports: [] as CapabilityReport[] }))
         ]);
         if (cancelled) return;
         setModels(modelsRes.models);
+        setLocalOllamaTags(localTags);
+        setPrefs(prefsRes.preferences);
+        const capMap: Record<string, CapabilityReport> = {};
+        for (const r of capsRes.reports ?? []) capMap[r.modelId] = r;
+        capabilitiesRef.current = capMap;
+        setCapabilities(capMap);
 
         const available = modelsRes.models.filter((m) => m.available);
+        const freeModeOn = prefsRes.preferences?.free_mode === true;
+        const usable = freeModeOn
+          ? available.filter((m) => !(m.free && modelBlockedInFreeMode(m)))
+          : available;
+        const defaultId = prefsRes.preferences?.default_model_id;
+        const defaultAllowed = defaultId && usable.some((m) => m.id === defaultId);
         const preferred =
           (requestedModel && available.find((m) => m.id === requestedModel)?.id) ||
-          (prefsRes.preferences?.default_model_id &&
-            available.find((m) => m.id === prefsRes.preferences.default_model_id)?.id) ||
+          (defaultAllowed ? defaultId : undefined) ||
+          usable[0]?.id ||
           available[0]?.id ||
           "";
         setModelId(preferred);
+        modelIdRef.current = preferred;
         const prefThink = prefsRes.preferences?.default_thinking;
         if (prefThink === "low") setThink(0);
         else if (prefThink === "high") setThink(2);
@@ -1043,6 +1095,7 @@ const ChatSession = memo(function ChatSession({
       abortRef.current = controller;
       setStreaming(true);
       setError(null);
+      setFreeBlocked(null);
       setWaitNote(null);
       const slowTimer = setTimeout(
         () => setWaitNote("Queued for the free relay — it waits its turn automatically."),
@@ -1084,9 +1137,11 @@ const ChatSession = memo(function ChatSession({
       };
 
       try {
+        const requestModelId = modelIdRef.current || modelId;
+        const bridgeOllama = typeof window !== "undefined" ? window.nexusDesktop?.ollama : undefined;
         const requestBody = JSON.stringify({
           conversationId: conversationIdRef.current ?? undefined,
-          model: modelId,
+          model: requestModelId,
           messages: history,
           regenerate,
           editedUser,
@@ -1096,6 +1151,9 @@ const ChatSession = memo(function ChatSession({
           jailbreak: true,
           customInstructions: jbInstructions,
           desktop: desktopReady && controlMode,
+          localOllama: Boolean(bridgeOllama),
+          localModels: bridgeOllama ? localOllamaTagsRef.current : undefined,
+          localHandshake: Boolean(bridgeOllama),
           projectId: projectIdRef.current ?? undefined,
           projectName: projectNameRef.current ?? undefined,
           taskContext:
@@ -1131,18 +1189,155 @@ const ChatSession = memo(function ChatSession({
         if (!res.ok || !res.body) {
           let message = `Request failed (${res.status})`;
           try {
-            const j = await res.json();
+            const j = (await res.json()) as {
+              error?: unknown;
+              code?: unknown;
+              model?: unknown;
+              alternatives?: unknown;
+            };
             if (j && typeof j.error === "string") message = j.error;
+            if (j && j.code === "FREE_MODE_BLOCKED") {
+              setFreeBlocked({
+                message,
+                model: typeof j.model === "string" ? j.model : null,
+                alternatives: Array.isArray(j.alternatives)
+                  ? (j.alternatives as { id?: unknown; name?: unknown; badge?: unknown }[])
+                      .slice(0, 6)
+                      .map((a) => ({
+                        id: String(a.id ?? ""),
+                        name: String(a.name ?? ""),
+                        badge: typeof a.badge === "string" ? a.badge : undefined
+                      }))
+                      .filter((a) => a.id)
+                  : []
+              });
+            }
           } catch {
             // no JSON body
           }
           throw new Error(message);
         }
 
+        let full = "";
+        const isJsonResponse = (res.headers.get("content-type") || "").toLowerCase().includes("application/json");
+        if (isJsonResponse) {
+          // Local Ollama handshake — the server prepared the prompt and persisted
+          // the user message; the desktop bridge streams the model on this PC.
+          const hs = (await res.json()) as {
+            local?: boolean;
+            conversationId?: string;
+            model?: string;
+            ollamaTag?: string;
+            systemPrompt?: string;
+            maxTokens?: number;
+            temperature?: number | null;
+            autoSelected?: boolean;
+            autoNote?: string;
+          };
+          if (!hs || hs.local !== true) throw new Error("Unexpected response from the server.");
+          if (typeof hs.conversationId === "string" && hs.conversationId !== conversationIdRef.current) {
+            conversationIdRef.current = hs.conversationId;
+            setConversationId(hs.conversationId);
+            onConversationCreated(sessionKey, hs.conversationId);
+            notifyConversationsChanged();
+          }
+          if (hs.autoSelected && typeof hs.model === "string" && hs.model !== requestModelId) {
+            modelIdRef.current = hs.model;
+            setModelId(hs.model);
+            const pickedModel = models.find((m) => m.id === hs.model);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, model_id: hs.model as string, provider: pickedModel?.provider ?? m.provider }
+                  : m
+              )
+            );
+            setWaitNote(hs.autoNote || `Auto-selected free model ${hs.model}`);
+          }
+          if (!bridgeOllama) {
+            throw new Error(
+              "Local Ollama models run through the Nexus desktop app. Open this chat in the desktop app with Ollama running."
+            );
+          }
+          const streamId = crypto.randomUUID();
+          const tag = hs.ollamaTag || String(requestModelId).replace(/^ollama:/, "");
+          const onAbort = () => {
+            void bridgeOllama.abortChat(streamId);
+          };
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            full = await new Promise<string>((resolve, reject) => {
+              let text = "";
+              let settled = false;
+              const off = bridgeOllama.onChat((evt) => {
+                if (!evt || evt.streamId !== streamId) return;
+                if (evt.type === "delta" && typeof evt.text === "string" && evt.text) {
+                  text += evt.text;
+                  setWaitNote(null);
+                  updateAssistant(text);
+                  if (voiceChatRef.current && speechStreamRef.current) speechStreamRef.current.push(evt.text);
+                } else if (evt.type === "reasoning") {
+                  if (!reasoningStart) reasoningStart = Date.now();
+                  setWaitNote(null);
+                } else if (evt.type === "done") {
+                  if (reasoningStart) reasoningMs = Date.now() - reasoningStart;
+                  settled = true;
+                  off();
+                  resolve(text);
+                } else if (evt.type === "error") {
+                  settled = true;
+                  off();
+                  reject(new Error(evt.message || "Local Ollama model failed."));
+                }
+              });
+              bridgeOllama
+                .startChat({
+                  streamId,
+                  tag,
+                  system: hs.systemPrompt,
+                  messages: history,
+                  maxTokens: hs.maxTokens,
+                  temperature: typeof hs.temperature === "number" ? hs.temperature : undefined
+                })
+                .then((r) => {
+                  if ((!r || r.ok !== true) && !settled) {
+                    settled = true;
+                    off();
+                    reject(new Error(r?.error || "Could not start the local Ollama model."));
+                  }
+                })
+                .catch((err) => {
+                  if (!settled) {
+                    settled = true;
+                    off();
+                    reject(err instanceof Error ? err : new Error(String(err)));
+                  }
+                });
+            });
+          } finally {
+            controller.signal.removeEventListener("abort", onAbort);
+          }
+          turnMs = Date.now() - turnStart;
+          if (full.trim() && typeof hs.conversationId === "string") {
+            try {
+              await fetch(`/api/conversations/${hs.conversationId}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  content: full,
+                  model_id: hs.model || requestModelId,
+                  provider: "ollama",
+                  meta: { turnMs: Date.now() - turnStart, reasoningMs }
+                })
+              });
+            } catch {
+              // message stays visible locally even if persistence failed
+            }
+          }
+        } else {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
-        let full = "";
 
         // eslint-disable-next-line no-constant-condition
         while (true) {
@@ -1172,9 +1367,25 @@ const ChatSession = memo(function ChatSession({
                   onConversationCreated(sessionKey, cid);
                   notifyConversationsChanged();
                 }
-                // Server switched to the next best model mid-reply (token cap / failure).
+                // Server switched models (auto free selection / mid-reply fallback).
+                // Keep the picker and this reply's label honest about who answered.
                 if (evt.switched === true && typeof evt.model === "string") {
-                  setModelId(evt.model);
+                  const switchedModel = evt.model;
+                  modelIdRef.current = switchedModel;
+                  setModelId(switchedModel);
+                  const switchedProvider = models.find((m) => m.id === switchedModel)?.provider;
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === assistantId
+                        ? { ...m, model_id: switchedModel, provider: switchedProvider ?? m.provider }
+                        : m
+                    )
+                  );
+                  if (evt.autoSelected === true) {
+                    setCcNotice(null);
+                    const autoNote = typeof evt.autoNote === "string" ? evt.autoNote : "";
+                    setWaitNote(autoNote || `Auto-selected free model ${switchedModel}`);
+                  }
                 }
               } else if (evt.type === "text" && typeof evt.text === "string") {
                 full += evt.text;
@@ -1236,6 +1447,7 @@ const ChatSession = memo(function ChatSession({
             }
           }
         }
+        }
 
         // An empty completion (relay hiccup / provider returned no tokens) must
         // never render as a blank "No content" reply — tell the user what to do.
@@ -1277,7 +1489,9 @@ const ChatSession = memo(function ChatSession({
       } catch (err) {
         const isAbort = err instanceof DOMException && err.name === "AbortError";
         if (!isAbort) {
-          setError(err instanceof Error ? err.message : "Something went wrong");
+          const message = err instanceof Error ? err.message : "Something went wrong";
+          // FREE MODE blocks render in their own panel with one-click free alternatives.
+          if (!message.startsWith("FREE MODE is on")) setError(message);
           setMessages((prev) => prev.filter((m) => !(m.id === assistantId && m.content === "")));
         } else {
           notifyConversationsChanged();
@@ -2567,6 +2781,83 @@ const ChatSession = memo(function ChatSession({
       return;
     }
 
+    // ---------- Computer-control model selection ----------
+    // If this clearly asks Nexus to operate Windows, check the verified
+    // capability record for the selected model. Prefer the user's model when it
+    // supports tools; otherwise recommend or switch to a verified compatible one.
+    setCcNotice(null);
+    const selectedModelId = modelIdRef.current || modelId;
+    if (desktopReady && controlMode && images.length === 0 && looksLikeComputerControlRequest(rawInput)) {
+      const caps = capabilitiesRef.current;
+      const selectedReport = caps[selectedModelId];
+      const selectedStatus = selectedReport?.status ?? "untested";
+      const incompatible = selectedStatus === "none" || selectedStatus === "unsupported";
+      const selectedName = models.find((m) => m.id === selectedModelId)?.name ?? selectedModelId;
+      const freeModeOn = prefs?.free_mode === true;
+      const isAllowed = (m: PublicModel) => !(freeModeOn && m.free && modelBlockedInFreeMode(m));
+      const ranked = availableModels
+        .filter((m) => {
+          if (m.id === selectedModelId || !m.available || !isAllowed(m)) return false;
+          const r = caps[m.id];
+          if (!r || r.stale) return false;
+          return (r.status === "ready" || r.status === "limited") && r.toolProtocolVerified;
+        })
+        .sort((a, b) => {
+          const ra = caps[a.id]?.status === "ready" ? 0 : 1;
+          const rb = caps[b.id]?.status === "ready" ? 0 : 1;
+          if (ra !== rb) return ra - rb;
+          const fa = a.free && !modelBlockedInFreeMode(a) ? 0 : 1;
+          const fb = b.free && !modelBlockedInFreeMode(b) ? 0 : 1;
+          return fa - fb;
+        });
+      const best = ranked[0] ?? null;
+      const statusText =
+        selectedStatus === "unsupported"
+          ? "RED — UNSUPPORTED OR FAILED"
+          : selectedStatus === "none"
+            ? "GRAY — NO COMPUTER CONTROL"
+            : selectedStatus === "limited"
+              ? "YELLOW — LIMITED COMPUTER CONTROL"
+              : "not verified yet";
+      if (incompatible) {
+        if (best) {
+          modelIdRef.current = best.id;
+          setModelId(best.id);
+          if (conversationIdRef.current) {
+            void fetch(`/api/conversations/${conversationIdRef.current}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ model_id: best.id })
+            }).catch(() => {});
+          }
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId ? { ...m, model_id: best.id, provider: best.provider } : m
+            )
+          );
+          setCcNotice({
+            kind: "warn",
+            text: `${selectedName} is rated ${statusText} for computer control, so this request is using ${best.name} (${caps[best.id]?.label ?? "verified compatible model"}).`,
+            previousModelId: selectedModelId,
+            previousName: selectedName
+          });
+        } else {
+          setCcNotice({
+            kind: "warn",
+            text: `${selectedName} is rated ${statusText} for computer control, and no other verified compatible model is available right now. Run capability tests on the Models page for reliable results.`,
+            recommendedName: undefined
+          });
+        }
+      } else if (selectedStatus === "untested" && best && caps[best.id]?.status === "ready") {
+        setCcNotice({
+          kind: "info",
+          text: `${selectedName} has not passed a computer-control test yet. ${best.name} is verified GREEN — switch to it from the model menu, or test ${selectedName} on the Models page.`,
+          recommendedId: best.id,
+          recommendedName: best.name
+        });
+      }
+    }
+
     setAgentBusy(true);
     try {
       await runWithDesktopTools(toIncoming(history), assistantId, false);
@@ -2816,7 +3107,10 @@ const ChatSession = memo(function ChatSession({
   };
 
   const changeModel = (next: string) => {
+    modelIdRef.current = next;
     setModelId(next);
+    setCcNotice(null);
+    setFreeBlocked(null);
     if (conversationId) {
       void fetch(`/api/conversations/${conversationId}`, {
         method: "PATCH",
@@ -4387,6 +4681,113 @@ const ChatSession = memo(function ChatSession({
             </div>
           )}
 
+          {freeBlocked && (
+            <div
+              role="alert"
+              className="mb-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-100"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <span className="flex-1">{freeBlocked.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setFreeBlocked(null)}
+                  aria-label="Dismiss free mode notice"
+                  className="-my-1 -mr-1 rounded-lg p-1 text-amber-200/80 hover:text-amber-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              {freeBlocked.alternatives.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium uppercase tracking-wide text-amber-200/80">
+                    Free alternatives:
+                  </span>
+                  {freeBlocked.alternatives.map((a) => (
+                    <button
+                      key={a.id}
+                      type="button"
+                      onClick={() => changeModel(a.id)}
+                      className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+                    >
+                      {a.name}
+                    </button>
+                  ))}
+                  <Link
+                    href="/models"
+                    className="text-xs font-medium text-amber-200 underline-offset-2 hover:underline"
+                  >
+                    All free models
+                  </Link>
+                </div>
+              )}
+            </div>
+          )}
+
+          {ccNotice && (
+            <div
+              role="status"
+              className={cn(
+                "mb-3 flex flex-wrap items-start justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-sm",
+                ccNotice.kind === "warn"
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-100"
+                  : "border-violet-500/40 bg-violet-500/10 text-violet-100"
+              )}
+            >
+              <span className="min-w-0 flex-1">{ccNotice.text}</span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {ccNotice.recommendedId && ccNotice.recommendedName && (
+                  <button
+                    type="button"
+                    onClick={() => changeModel(ccNotice.recommendedId as string)}
+                    className="rounded-lg border border-violet-400/45 bg-violet-500/20 px-2.5 py-1 text-xs font-medium text-violet-50 hover:bg-violet-500/30"
+                  >
+                    Switch to {ccNotice.recommendedName}
+                  </button>
+                )}
+                {ccNotice.previousModelId && ccNotice.previousName && (
+                  <button
+                    type="button"
+                    onClick={() => changeModel(ccNotice.previousModelId as string)}
+                    className="rounded-lg border border-ink-600 bg-ink-900/60 px-2.5 py-1 text-xs font-medium text-muted hover:text-fg"
+                  >
+                    Switch back to {ccNotice.previousName}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCcNotice(null)}
+                  aria-label="Dismiss model notice"
+                  className="rounded-lg p-1 text-muted hover:text-fg"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {prefs?.free_mode && currentModel?.free && modelBlockedInFreeMode(currentModel) && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/[0.07] px-3.5 py-2 text-xs text-emerald-100">
+              <span>
+                <strong>{currentModel.name}</strong> requires paid or trial-credit access and is blocked while FREE MODE
+                is on.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const freeOnes = models.filter(
+                    (m) => m.available && m.free && !modelBlockedInFreeMode(m)
+                  );
+                  const alt =
+                    freeOnes.find((m) => (m.capabilities ?? []).includes("tools")) ?? freeOnes[0];
+                  if (alt) changeModel(alt.id);
+                }}
+                className="rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-100 hover:bg-emerald-500/25"
+              >
+                Use best free model
+              </button>
+            </div>
+          )}
+
           {attachments.length > 0 && mediaKind === "chat" && (
             <div className="mb-3 flex flex-wrap items-end gap-2">
               {attachments.map((a) =>
@@ -4609,6 +5010,23 @@ const ChatSession = memo(function ChatSession({
 
             {/* Bottom action bar: compact controls matching the workspace layout */}
             <div className="flex flex-wrap items-center gap-1.5 border-t border-ink-700/50 bg-ink-950/30 px-3 py-2">
+              {prefs?.free_mode && (
+                <Link
+                  href="/settings/free"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/45 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/20"
+                  title="FREE MODE is on — paid inference is blocked. Click for free model settings."
+                >
+                  <Gift className="h-3.5 w-3.5" /> FREE MODE
+                </Link>
+              )}
+              {localOllamaTags.length > 0 && (
+                <span
+                  className="hidden items-center gap-1 rounded-xl border border-sky-500/35 bg-sky-500/10 px-2.5 py-1.5 text-[11px] font-medium text-sky-200 sm:inline-flex"
+                  title={`Local Ollama models detected: ${localOllamaTags.join(", ")}`}
+                >
+                  {localOllamaTags.length} local
+                </span>
+              )}
               <div className="flex-1" />
 
               <button

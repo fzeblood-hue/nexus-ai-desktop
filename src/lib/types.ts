@@ -1,3 +1,5 @@
+import type { FreeAccessInfo } from "./providers/registry";
+
 export interface PublicModel {
   id: string;
   provider: string;
@@ -8,6 +10,10 @@ export interface PublicModel {
   pricing: { inputPer1M?: number; outputPer1M?: number; currency: string } | null;
   available: boolean;
   relay?: boolean;
+  /** Runs locally through Ollama. */
+  local?: boolean;
+  /** Honest free-access classification for the configured access method. */
+  free?: FreeAccessInfo;
 }
 
 export interface ProviderInfo {
@@ -104,6 +110,14 @@ export interface PreferencesRow {
   default_thinking?: "low" | "medium" | "high" | null;
   email_notifications: boolean;
   product_updates: boolean;
+  /** FREE MODE blocks any inference that could spend money (paid keys, trial credits). */
+  free_mode?: boolean;
+  /** Automatically pick the best compatible free model when the current one is blocked/unavailable. */
+  auto_free_select?: boolean;
+  /** Preferred free model id for AUTO SELECT FREE MODEL. */
+  free_model_preference?: string | null;
+  /** Preferred local Ollama tag (bare tag, e.g. "qwen3.5:4b"). */
+  local_model_preference?: string | null;
 }
 
 export interface InstructionsRow {

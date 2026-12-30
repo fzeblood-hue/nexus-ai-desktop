@@ -1,4 +1,4 @@
-import { MODELS, getModel } from "./providers/registry";
+import { getModel } from "./providers/registry";
 
 export { getModel };
 
@@ -25,7 +25,7 @@ export interface ChatBody {
 }
 
 export function isValidModel(id: unknown): id is string {
-  return typeof id === "string" && MODELS.some((m) => m.id === id);
+  return typeof id === "string" && Boolean(getModel(id));
 }
 
 export function sanitizeMessages(input: unknown): IncomingMessage[] | null {

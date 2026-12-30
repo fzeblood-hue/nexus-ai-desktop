@@ -12,6 +12,8 @@ export type NexusToolName =
   | "trash_path"
   | "search_files"
   | "run_command"
+  | "check_privileges"
+  | "run_elevated"
   | "screenshot"
   | "clipboard_read"
   | "clipboard_write"
@@ -86,6 +88,68 @@ export interface NexusDesktopBridge {
     save(task: PersistentTask): Promise<{ ok: boolean; task?: PersistentTask; error?: string }>;
     remove(id: string): Promise<{ ok: boolean; removed?: boolean }>;
   };
+  /** Windows privilege status and legitimate UAC elevation requests. */
+  privilege?: (
+    action: "status" | "analyze" | "request",
+    payload?: Record<string, unknown>
+  ) => Promise<Record<string, unknown>>;
+  /** Local Ollama runtime (status, explicit model pulls, local chat streaming). */
+  ollama?: {
+    status(): Promise<OllamaBridgeStatus>;
+    pull(tag: string): Promise<{ ok: boolean; tag?: string; started?: boolean; error?: string }>;
+    cancelPull(tag: string): Promise<{ ok: boolean }>;
+    remove(tag: string): Promise<{ ok: boolean; tag?: string; error?: string }>;
+    install(): Promise<{ ok: boolean; installed?: boolean; alreadyInstalled?: boolean; output?: string; error?: string }>;
+    startChat(payload: {
+      streamId: string;
+      tag: string;
+      system?: string;
+      messages: unknown[];
+      maxTokens?: number;
+      temperature?: number | null;
+    }): Promise<{ ok: boolean; streamId?: string; tag?: string; error?: string }>;
+    abortChat(streamId: string): Promise<{ ok: boolean }>;
+    onProgress(cb: (p: OllamaProgressEvent) => void): () => void;
+    onChat(cb: (evt: OllamaChatEvent) => void): () => void;
+  };
+}
+
+export interface OllamaProgressEvent {
+  tag: string;
+  status?: string;
+  total?: number;
+  completed?: number;
+  percent?: number;
+  done?: boolean;
+  error?: string;
+}
+
+export interface OllamaChatEvent {
+  streamId: string;
+  type: "delta" | "reasoning" | "done" | "error";
+  text?: string;
+  message?: string;
+  finishReason?: string | null;
+  aborted?: boolean;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+}
+
+export interface OllamaBridgeStatus {
+  ok?: boolean;
+  reachable?: boolean;
+  version?: string;
+  baseUrl?: string;
+  error?: string;
+  models?: { name: string; sizeBytes: number; modifiedAt?: string; family?: string; parameters?: string; quantization?: string }[];
+  hardware?: {
+    totalMemGb?: number;
+    freeMemGb?: number;
+    cpus?: number;
+    cpuModel?: string;
+    platform?: string;
+    gpus?: { name: string; vramGb?: number | null }[];
+  };
+  source?: string;
 }
 
 export interface PersistentTask {
@@ -119,7 +183,9 @@ const TOOL_LABELS: Record<NexusToolName, string> = {
   make_dir: "Create a folder on this computer",
   trash_path: "Move a file/folder to the recycle bin",
   search_files: "Search for files by name",
-  run_command: "Run a shell command on this computer",
+  run_command: "Run a shell command on this computer (asks Windows UAC only if admin is required)",
+  check_privileges: "Check Windows administrator status and whether an operation needs elevation",
+  run_elevated: "Run a command as administrator through the Windows UAC prompt",
   screenshot: "Capture the screen",
   clipboard_read: "Read the clipboard",
   clipboard_write: "Write to the clipboard",
@@ -782,7 +848,21 @@ export function summarizeDesktopResult(call: NexusToolCall, res: Record<string, 
     }
     case "install_app": {
       const label = String(res.name ?? call.args.name ?? "app");
-      return `Installed ${label}${res.id ? ` (${String(res.id)})` : ""}.`;
+      const elev = res.elevated === true ? " (elevated after UAC approval)" : "";
+      return `Installed ${label}${res.id ? ` (${String(res.id)})` : ""}${elev}.`;
+    }
+    case "check_privileges": {
+      const admin = res.isAdmin === true;
+      const lines = [`Current process: ${admin ? "elevated (Administrator)" : "standard user (not elevated)"}.`];
+      const cmd = res.commandAnalysis as { requiresAdmin?: boolean; reason?: string } | undefined;
+      if (cmd) lines.push(`Command: ${cmd.requiresAdmin ? `needs admin — ${cmd.reason}` : "does not need admin"}`);
+      const app = res.appAnalysis as { requiresAdmin?: boolean; reason?: string } | undefined;
+      if (app) lines.push(`App: ${app.requiresAdmin ? `needs admin — ${app.reason}` : "does not need admin"}`);
+      return lines.join(" ");
+    }
+    case "run_elevated": {
+      const elev = res.elevated === true ? " with administrator rights (UAC approved)" : "";
+      return `Ran \`${String(call.args.command ?? "")}\`${elev}: exit ${String(res.exitCode ?? "?")}.`;
     }
     case "screenshot":
       return "Captured your screen.";

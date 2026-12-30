@@ -366,3 +366,28 @@ alter table public.obliterated_settings enable row level security;
 drop policy if exists "obliterated_all_own" on public.obliterated_settings;
 create policy "obliterated_all_own" on public.obliterated_settings
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- ---- Upgrade: FREE MODE preferences + verified model capabilities ----
+alter table public.user_preferences add column if not exists free_mode boolean not null default false;
+alter table public.user_preferences add column if not exists free_model_preference text;
+alter table public.user_preferences add column if not exists local_model_preference text;
+alter table public.user_preferences add column if not exists auto_free_select boolean not null default false;
+
+create table if not exists public.model_capability_checks (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  model_id text not null,
+  status text not null default 'untested',
+  report jsonb not null default '{}'::jsonb,
+  config_hash text not null default '',
+  tested_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (user_id, model_id)
+);
+
+alter table public.model_capability_checks enable row level security;
+
+drop policy if exists "model_capability_checks_all_own" on public.model_capability_checks;
+create policy "model_capability_checks_all_own" on public.model_capability_checks
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);

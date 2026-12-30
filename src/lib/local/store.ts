@@ -19,6 +19,7 @@ export interface LocalDb {
   project_files: LocalRow[];
   project_revisions: LocalRow[];
   project_builds: LocalRow[];
+  model_capability_checks: LocalRow[];
   delete_requests: LocalRow[];
 }
 
@@ -38,6 +39,7 @@ const EMPTY_DB: LocalDb = {
   project_files: [],
   project_revisions: [],
   project_builds: [],
+  model_capability_checks: [],
   delete_requests: []
 };
 
@@ -79,6 +81,7 @@ export function readDb(): LocalDb {
       project_files: [],
       project_revisions: [],
       project_builds: [],
+      model_capability_checks: [],
       delete_requests: []
     };
   }

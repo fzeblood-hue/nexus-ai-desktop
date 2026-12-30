@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { isValidModel } from "@/lib/validation";
+import { getModel, isValidModel } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -80,6 +80,68 @@ export async function PATCH(request: NextRequest, { params }: Params) {
 
   if (error || !data) return NextResponse.json({ error: "Update failed" }, { status: 500 });
   return NextResponse.json({ conversation: data });
+}
+
+/**
+ * Append an assistant reply produced locally by the desktop's Ollama runtime.
+ * Only local `ollama:*` models may be persisted this way — everything else is
+ * generated and saved server-side by /api/chat.
+ */
+export async function POST(request: NextRequest, { params }: Params) {
+  const { id } = await params;
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  let body: Record<string, unknown>;
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  const content = typeof body.content === "string" ? body.content : "";
+  const modelId = body.modelId;
+  if (!content.trim() || content.length > 400_000) {
+    return NextResponse.json({ error: "Invalid content" }, { status: 400 });
+  }
+  if (!isValidModel(modelId)) return NextResponse.json({ error: "Unknown model" }, { status: 400 });
+  const def = getModel(modelId)!;
+  if (def.provider !== "ollama") {
+    return NextResponse.json({ error: "Only local Ollama replies can be appended directly" }, { status: 400 });
+  }
+
+  const { data: convo } = await supabase
+    .from("conversations")
+    .select("id")
+    .eq("id", id)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (!convo) return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+
+  const meta = body.meta && typeof body.meta === "object" ? body.meta : {};
+  const { data: saved, error } = await supabase
+    .from("messages")
+    .insert({
+      conversation_id: id,
+      user_id: user.id,
+      role: "assistant",
+      content,
+      model_id: def.id,
+      provider: def.provider,
+      tokens_used: typeof body.tokens === "number" && Number.isFinite(body.tokens) ? Math.floor(body.tokens) : null,
+      attachments: [{ type: "meta", ...meta }]
+    })
+    .select("id, role, content, created_at")
+    .single();
+  if (error || !saved) return NextResponse.json({ error: "Failed to save reply" }, { status: 500 });
+
+  await supabase
+    .from("conversations")
+    .update({ model_id: def.id, provider: def.provider, updated_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("user_id", user.id);
+
+  return NextResponse.json({ message: saved });
 }
 
 export async function DELETE(_request: NextRequest, { params }: Params) {

@@ -12,6 +12,7 @@ import {
   Code2,
   Cpu,
   FolderKanban,
+  Gift,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -56,7 +57,8 @@ import type { ConversationRow } from "@/lib/types";
 const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/models", label: "Models", icon: Cpu },
-  { href: "/compare", label: "Compare", icon: Scale }
+  { href: "/compare", label: "Compare", icon: Scale },
+  { href: "/settings/free", label: "Free Mode", icon: Gift }
 ];
 
 interface ProjectRow {

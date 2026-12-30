@@ -74,6 +74,33 @@ export async function PATCH(request: NextRequest) {
     }
   }
 
+  if (typeof body.free_mode === "boolean") {
+    updates.free_mode = body.free_mode;
+  }
+  if (typeof body.auto_free_select === "boolean") {
+    updates.auto_free_select = body.auto_free_select;
+  }
+  for (const key of ["free_model_preference", "local_model_preference"] as const) {
+    if (body[key] !== undefined) {
+      const v = body[key];
+      if (v === null || v === "") {
+        updates[key] = null;
+      } else if (typeof v === "string" && v.length <= 160) {
+        const trimmed = v.trim();
+        if (!trimmed) updates[key] = null;
+        else if (key === "local_model_preference") {
+          // Accept either a bare Ollama tag or a full ollama:<tag> model id.
+          const tag = trimmed.startsWith("ollama:") ? trimmed.slice(7) : trimmed;
+          updates[key] = tag;
+        } else {
+          updates[key] = isValidModel(trimmed) ? trimmed : null;
+        }
+      } else {
+        return NextResponse.json({ error: `Invalid ${key}` }, { status: 400 });
+      }
+    }
+  }
+
   if (typeof body.email_notifications === "boolean") {
     updates.email_notifications = body.email_notifications;
   }
