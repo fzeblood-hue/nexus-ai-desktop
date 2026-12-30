@@ -1,8 +1,8 @@
-version: 1.0.1
+version: 1.0.2
 files:
-  - url: Nexus-AI-Desktop-Setup-1.0.1.exe
-    sha512: ZAdij6xnzwrLSFmGauy2+QqTS2OZVaXH9xb2UOuoxzc7mge9Mjof3lZ5+xaGemJ9mzezHAZxug2F00oRwwaItA==
-    size: 122411869
-path: Nexus-AI-Desktop-Setup-1.0.1.exe
-sha512: ZAdij6xnzwrLSFmGauy2+QqTS2OZVaXH9xb2UOuoxzc7mge9Mjof3lZ5+xaGemJ9mzezHAZxug2F00oRwwaItA==
-releaseDate: '2026-12-30T05:01:04.792Z'
+  - url: Nexus-AI-Desktop-Setup-1.0.2.exe
+    sha512: td2uxYMp5fGVFxLGxceZC2sNUeSnie9aPCjnURYNTIHgPbocPetVkx4MB1q4xkQBTmbDZ2NuAmKvMBbbYsdr+Q==
+    size: 122413516
+path: Nexus-AI-Desktop-Setup-1.0.2.exe
+sha512: td2uxYMp5fGVFxLGxceZC2sNUeSnie9aPCjnURYNTIHgPbocPetVkx4MB1q4xkQBTmbDZ2NuAmKvMBbbYsdr+Q==
+releaseDate: '2026-12-30T06:07:44.775Z'

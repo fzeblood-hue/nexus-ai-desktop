@@ -103,6 +103,9 @@ Available tools (name — args):
 - clipboard_read — {} / clipboard_write — {text}
 - open_path — {path} — open a file or folder in its default app
 - open_app — {name} — launch ANY installed app or game by name (chrome, notepad, calc, explorer, msedge, code, spotify, ms-settings:, fortnite, epic games launcher, valorant, roblox, obs, steam, discord, etc.). It resolves Start Menu / registry / installed programs, launches it, brings it to the front if already open, and verifies a real window appeared — report the real result.
+- list_windows — {} — list open windows on this computer (pid, process, window title)
+- focus_app — {name} — switch to an open app by name or window title
+- close_app — {name, except?} — close a running app by name. To close every open app except a few, use name "everything" with except: ["roblox","nexus"]. Nexus itself and core Windows processes are always protected and cannot be closed by the assistant.
 - install_app — {name} — install a Windows app with winget (e.g. "virtualbox", "vlc", "7zip", "discord", "obs studio") and wait for the real result. Use this whenever the user asks to install/download an app or a requested app is not installed yet. It returns ok:true + installed:true only when the package is really registered; if it fails, report the error.
 - open_external — {url} — open an http(s) URL in the default browser
 - pick_directory — {} / pick_file — {} — native dialogs for the user to choose a path
@@ -130,6 +133,7 @@ Rules:
 - APPS: ordinary apps launch normally with open_app (no elevation). Windows administrative tools (regedit, services, event viewer, etc.) and apps whose manifest requests administrator rights trigger UAC only when genuinely required; if the user cancels, say the app was not launched. Do not tell the user you ran something as administrator unless the result has elevated:true.
 - TASK CYCLE: understand the request → plan the concrete steps → execute the first step with a tool → verify the real result → update your plan → continue with the next unfinished step → only then report completion. Never forget the original objective after one step. Never repeat a step that already succeeded. If a step fails, record the real error, keep going with the remaining independent steps, and report the failure honestly with how to fix or locate the missing app.
 - MULTIPLE APPS IN ONE REQUEST: "Open Discord and Chrome" means one open_app call per app, in order. If one fails, still attempt the others and explain the failed one.
+- CLOSING EVERYTHING EXCEPT SOME APPS: "close everything except Roblox and Nexus" → close_app {"name":"everything","except":["roblox","nexus"]} — one call, never send "nexus" as a close target. For a normal single app use close_app {"name":"<app>"}.
 - When the task is complete, reply normally with no tool block.`;
 
 export function buildSystemPrompt(

@@ -541,6 +541,49 @@ function pickHtmlEntry(files: string[]): string | null {
   })[0];
 }
 
+/** Split "Roblox and Nexus" / "roblox, nexus" into clean app names. */
+export function splitAppNameList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const piece of raw.split(/\s*(?:,|&|\band\b)\s*/i)) {
+    const name = piece
+      .trim()
+      .replace(/\s+/g, " ")
+      .replace(/^(?:the|my)\s+/i, "")
+      .replace(/\s+(?:apps?|applications?|programs?|windows?)$/i, "")
+      .replace(/\s+(?:please|too|as well)$/i, "")
+      .trim();
+    if (!name || name.length > 60 || !/^[a-z0-9 ._+&-]+$/i.test(name)) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+/**
+ * "close everything except Roblox and Nexus" / "close all apps but X, Y" → one
+ * close_app call with name "everything" and the kept apps in `except`. Matched
+ * before any "and" split so kept apps (Nexus included) are never close targets.
+ */
+export function parseCloseAllCommand(raw: string): NexusToolCall | null {
+  const text = String(raw || "")
+    .trim()
+    .replace(/[.!?]+$/, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+  if (!text) return null;
+  const match = text.match(
+    /^(?:please\s+)?(?:close|quit|exit|kill|shut(?:\s+down)?|end|stop)\s+(?:down\s+)?(?:everything|every\s+(?:open\s+)?(?:app|application|program|window)|all(?:\s+of)?(?:\s+(?:the\s+|my\s+)?(?:open\s+)?(?:apps?|applications?|programs?|windows?))?)(?:\s*,?\s+(?:(?:except|excluding|exclude)(?:\s+for)?|but|besides|other\s+than|apart\s+from|save(?:\s+for)?)\s+(.+))?$/
+  );
+  if (!match) return null;
+  const except = splitAppNameList(match[1]);
+  return { tool: "close_app", args: except.length ? { name: "everything", except } : { name: "everything" } };
+}
+
 /**
  * Deterministic parser for simple "do it on my computer" commands.
  * Models on the free relay sometimes refuse computer control, so basic actions
@@ -683,6 +726,10 @@ export function parseDirectDesktopCommand(
     return { tool: "open_path", args: { path: rel } };
   }
 
+  // Close every open app (optionally keeping some): "close everything except roblox and nexus".
+  const closeAll = parseCloseAllCommand(text);
+  if (closeAll) return closeAll;
+
   // Close an app: "close discord", "close chrome and discord".
   const closeMatch = lower.match(/^(?:close|quit|exit|kill)\s+(?:the\s+)?(?:(?:app|application|program|window)\s+)?([a-z0-9 ._+&-]+)$/);
   if (closeMatch) {
@@ -775,6 +822,12 @@ export function parseDirectDesktopCommands(
 ): NexusToolCall[] {
   const text = raw.trim().replace(/[.!?]+$/, "");
   if (!text) return [];
+
+  // Close-all requests are one command — "close everything except Roblox and
+  // Nexus" must never split on "and" into "close everything except Roblox" and
+  // a second call that closes Nexus itself.
+  const closeAllWhole = parseCloseAllCommand(text);
+  if (closeAllWhole) return [closeAllWhole];
 
   // Try the multi-action split FIRST: "Open Discord and Chrome" must become
   // two open_app calls, not one app literally named "discord and chrome".
@@ -877,6 +930,18 @@ export function summarizeDesktopResult(call: NexusToolCall, res: Record<string, 
       }.`;
     }
     case "close_app": {
+      if (res.mode === "all") {
+        const closed = Array.isArray(res.closedApps) ? (res.closedApps as { process?: string; title?: string }[]) : [];
+        const kept = Array.isArray(res.keptOpen) ? (res.keptOpen as unknown[]).map(String) : [];
+        const failed = Array.isArray(res.failed) ? (res.failed as { name?: string }[]).map((f) => String(f.name || "app")) : [];
+        const names = [...new Set(closed.map((a) => String(a.process || a.title || "app")).filter(Boolean))];
+        const closedText = names.length
+          ? `Closed ${names.length} app${names.length === 1 ? "" : "s"}: ${names.slice(0, 12).join(", ")}${names.length > 12 ? "…" : ""}.`
+          : "Nothing else was open to close.";
+        const keptText = kept.length ? ` Kept ${kept.join(", ")} open.` : "";
+        const failedText = failed.length ? ` Couldn't close: ${failed.join(", ")}.` : "";
+        return `${closedText}${keptText}${failedText}`;
+      }
       return `Closed ${String(res.name ?? call.args.name ?? "app")}.`;
     }
     case "list_windows": {

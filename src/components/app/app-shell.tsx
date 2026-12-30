@@ -1156,6 +1156,17 @@ export function AppShell({
                 </button>
               )}
               {desktopReady && (
+                <div
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] text-muted/60"
+                  title="Installed Nexus AI Desktop version"
+                >
+                  <span>Nexus AI Desktop</span>
+                  <span className="font-mono text-muted/85">
+                    {desktopUpdate?.currentVersion ? `v${desktopUpdate.currentVersion}` : "version unavailable"}
+                  </span>
+                </div>
+              )}
+              {desktopReady && (
                 <button
                   type="button"
                   onClick={handleDesktopUpdateClick}

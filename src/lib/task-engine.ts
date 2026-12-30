@@ -58,8 +58,15 @@ export function stepLabel(call: NexusToolCall): string {
   switch (call.tool) {
     case "open_app":
       return name ? `Open ${name}` : "Open app";
-    case "close_app":
+    case "close_app": {
+      const except = Array.isArray(args.except)
+        ? args.except.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
+      if (name && /^(?:everything|all)$/i.test(name)) {
+        return except.length ? `Close everything except ${except.join(", ")}` : "Close everything";
+      }
       return name ? `Close ${name}` : "Close app";
+    }
     case "focus_app":
       return name ? `Switch to ${name}` : "Switch app";
     case "install_app":
