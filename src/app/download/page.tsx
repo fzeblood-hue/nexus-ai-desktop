@@ -80,7 +80,7 @@ const RELEASE_ARTIFACTS: Artifact[] = [
   {
     name: "Nexus-AI-Desktop-Setup-1.0.0.exe",
     file: `${RELEASE_BASE}/Nexus-AI-Desktop-Setup-1.0.0.exe`,
-    sizeMB: "123 MB",
+    sizeMB: "116 MB",
     platform: "Windows",
     kind: "installer"
   },
